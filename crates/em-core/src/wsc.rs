@@ -548,6 +548,9 @@ pub struct M2Output {
     pub cmdu: Vec<u8>,
     /// No emitted fronthaul BSS carries WPA2 PSK.
     pub no_fronthaul_psk: bool,
+    /// Indexes into the `rows` argument of the rows sent, in TLV order; empty for a Tear Down M2
+    /// (0014 D6: the controller records the SSIDs it actually sent).
+    pub sent_rows: Vec<usize>,
 }
 
 /// An ordered controller effect to apply only after M2 handoff succeeds.
@@ -694,6 +697,16 @@ fn make_m2(
     Ok(attributes)
 }
 
+fn effective_auth(band: FreqBand, row: &NetworkSsid<'_>) -> u16 {
+    if band == FreqBand::BAND_6_GHZ
+        && [AUTH_WPA2_PERSONAL, 0x0010, 0x0001, AUTH_FLAGS].contains(&row.authentication_type)
+    {
+        AUTH_SAE
+    } else {
+        row.authentication_type
+    }
+}
+
 /// Builds an M2 CMDU with one independently keyed WSC TLV per selected haul.
 ///
 /// # Errors
@@ -712,38 +725,110 @@ pub fn build_m2(
     if !identity_ok(id) {
         return Err(Error::Construction);
     }
-    let private = DhPrivate::generate(random).map_err(|_| Error::Construction)?;
     let mut selected = Vec::new();
     for haul in 0..limit {
         let haul = u8::try_from(haul).map_err(|_| Error::Construction)?;
-        let effective_auth = |row: &NetworkSsid<'_>| {
-            if m1.band == FreqBand::BAND_6_GHZ
-                && [AUTH_WPA2_PERSONAL, 0x0010, 0x0001, AUTH_FLAGS]
-                    .contains(&row.authentication_type)
-            {
-                AUTH_SAE
-            } else {
-                row.authentication_type
-            }
-        };
-        if let Some(row) = rows.iter().find(|row| {
-            let auth = effective_auth(row);
+        if let Some((index, row)) = rows.iter().enumerate().find(|(_, row)| {
+            let auth = effective_auth(m1.band, row);
             row.enabled
                 && row.haul_types.contains(&haul)
                 && row.bands.contains(&m1.band)
                 && auth != 0
                 && (auth & m1.authentication_flags) == auth
         }) {
-            selected.push((haul, Some((row, effective_auth(row)))));
+            selected.push((haul, Some((index, row, effective_auth(m1.band, row)))));
         }
     }
+    encode_m2(m1, id, selected, ids, random, true)
+}
+
+/// Builds an M2 CMDU from a device profile's rows for the M1's band, in list order (0014 D5, with `em-rs:Config`).
+///
+/// Sends up to the M1's advertised BSS capacity, or a single Tear Down M2 if no row qualifies.
+/// Upstream walks haul indices (`ba4180b:src/em/config/em_configuration.cpp:4205-4221`).
+///
+/// Rows are expected to come from a validated `em-db` device profile, with exactly one
+/// canonical haul per row, no haul repeated within a band list, and at most five rows.
+/// Of those profile constraints, this builder checks only that each row has one haul.
+/// It otherwise sends the supplied rows subject to selection and the advertised capacity.
+///
+/// # Errors
+/// Returns [`Error::NoBssCapacity`] for zero BSS capacity and [`Error::Construction`]
+/// for an invalid identity, a row without exactly one haul index, or an encoding or randomness failure.
+pub fn build_m2_in_list_order(
+    m1: &M1<'_>,
+    id: &Identity<'_>,
+    rows: &[NetworkSsid<'_>],
+    ids: &mut MsgIdCounter,
+    random: &mut impl RandomSource,
+) -> Result<M2Output, Error> {
+    let limit = usize::from(m1.max_bss);
+    if limit == 0 {
+        return Err(Error::NoBssCapacity);
+    }
+    if !identity_ok(id) || rows.iter().any(|row| row.haul_types.len() != 1) {
+        return Err(Error::Construction);
+    }
+    let mut selected = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        let auth = effective_auth(m1.band, row);
+        let reason = if !row.enabled {
+            "disabled"
+        } else if !row.bands.contains(&m1.band) {
+            "band not listed"
+        } else if auth == 0 || (auth & m1.authentication_flags) != auth {
+            "authentication not allowed by the M1"
+        } else if selected.len() == limit {
+            "max_bss reached"
+        } else {
+            selected.push((row.haul_types[0], Some((index, row, auth))));
+            continue;
+        };
+        // Debug formatting escapes control characters, so an SSID cannot split the log line.
+        tracing::info!(ssid = ?String::from_utf8_lossy(row.ssid), reason, "skipping M2 row");
+    }
+    encode_m2(m1, id, selected, ids, random, true)
+}
+
+/// Builds the single Tear Down M2 sent to a device the admission gate does not admit (0014 D5 step 6, D14, D15).
+/// Unlike the other builders it does not warn "no fronthaul M2 carries PSK"; the caller logs the admission reason.
+///
+/// # Errors
+/// Returns [`Error::NoBssCapacity`] for zero BSS capacity and [`Error::Construction`]
+/// for an invalid identity or an encoding or randomness failure.
+pub fn build_tear_down_m2(
+    m1: &M1<'_>,
+    id: &Identity<'_>,
+    ids: &mut MsgIdCounter,
+    random: &mut impl RandomSource,
+) -> Result<M2Output, Error> {
+    if m1.max_bss == 0 {
+        return Err(Error::NoBssCapacity);
+    }
+    if !identity_ok(id) {
+        return Err(Error::Construction);
+    }
+    encode_m2(m1, id, Vec::new(), ids, random, false)
+}
+
+type SelectedRow<'a> = (u8, Option<(usize, &'a NetworkSsid<'a>, u16)>);
+
+fn encode_m2(
+    m1: &M1<'_>,
+    id: &Identity<'_>,
+    mut selected: Vec<SelectedRow<'_>>,
+    ids: &mut MsgIdCounter,
+    random: &mut impl RandomSource,
+    warn_no_fronthaul_psk: bool,
+) -> Result<M2Output, Error> {
+    let private = DhPrivate::generate(random).map_err(|_| Error::Construction)?;
     if selected.is_empty() {
         selected.push((0, None));
     }
     let no_fronthaul_psk = !selected.iter().any(|(haul, row)| {
-        *haul != 1 && row.is_some_and(|(_, auth)| auth & AUTH_WPA2_PERSONAL != 0)
+        *haul != 1 && row.is_some_and(|(_, _, auth)| auth & AUTH_WPA2_PERSONAL != 0)
     });
-    if no_fronthaul_psk {
+    if no_fronthaul_psk && warn_no_fronthaul_psk {
         tracing::warn!("no fronthaul M2 carries PSK");
     }
     let mut builder = MsgBuilder::new(
@@ -752,6 +837,7 @@ pub fn build_m2(
     );
     builder.body(&ApRadioIdentifier(MacValue { mac: m1.radio }));
     let mut used = Vec::<SecretArray<16>>::new();
+    let mut sent_rows = Vec::new();
     for (haul, row) in selected {
         let mut next = None;
         for _ in 0..16 {
@@ -762,7 +848,11 @@ pub fn build_m2(
             }
         }
         let n2 = next.ok_or(Error::Construction)?;
-        let raw = make_m2(m1, id, &private, n2.expose(), row, haul, random)?;
+        let config = row.map(|(index, row, auth)| {
+            sent_rows.push(index);
+            (row, auth)
+        });
+        let raw = make_m2(m1, id, &private, n2.expose(), config, haul, random)?;
         builder.tlv(TlvType::WSC, &raw);
         used.push(n2);
     }
@@ -770,6 +860,7 @@ pub fn build_m2(
         radio: m1.radio,
         cmdu: builder.finish().map_err(|_| Error::Construction)?,
         no_fronthaul_psk,
+        sent_rows,
     })
 }
 
@@ -1101,11 +1192,30 @@ mod tests {
         }
     }
     fn setup() -> (Session, Vec<u8>, MsgIdCounter, TestRandom) {
+        setup_for(&params())
+    }
+    fn setup_for(params: &M1Params<'_>) -> (Session, Vec<u8>, MsgIdCounter, TestRandom) {
         let mut session = Session::new();
         let mut ids = MsgIdCounter::new();
         let mut random = TestRandom(0);
-        let m1 = build_m1(&params(), &mut ids, &mut random, &mut session).unwrap();
+        let m1 = build_m1(params, &mut ids, &mut random, &mut session).unwrap();
         (session, m1, ids, random)
+    }
+    fn out_of_haul_order_rows() -> [NetworkSsid<'static>; 3] {
+        [
+            row(&[4], b"hotspot", b"password", AUTH_WPA2_PERSONAL, true),
+            row(&[1], b"back", b"password", AUTH_WPA2_PERSONAL, true),
+            row(&[0], b"front", b"password", AUTH_WPA2_PERSONAL, true),
+        ]
+    }
+    fn assert_m2_rows(session: &mut Session, output: &M2Output, expected: &[(&[u8], u8)]) {
+        assert_eq!(wsc_payloads(&output.cmdu).len(), expected.len());
+        let bsses = accept_m2(session, AgentState::WscM2Pending, CTRL, &output.cmdu).unwrap();
+        let selected: Vec<_> = bsses
+            .iter()
+            .map(|bss| (bss.ssid.as_slice(), bss.haul_type))
+            .collect();
+        assert_eq!(selected, expected);
     }
     fn wsc_payloads(frame: &[u8]) -> Vec<&[u8]> {
         let (_, area) = CmduHeader::parse(frame).unwrap();
@@ -1345,6 +1455,7 @@ mod tests {
             &mut random,
         )
         .unwrap();
+        assert_eq!(result.sent_rows, [] as [usize; 0]);
         let config = accept_m2(&mut session, AgentState::WscM2Pending, CTRL, &result.cmdu).unwrap();
         assert_eq!(config.len(), 1);
         assert!(config[0].multi_ap.tear_down);
@@ -1498,6 +1609,7 @@ mod tests {
         // intentional-difference:m2-auth-from-m1 em_configuration.cpp:5884-5893
         assert_eq!(wsc_payloads(&output.cmdu).len(), 1);
         assert!(output.no_fronthaul_psk);
+        assert_eq!(output.sent_rows, [1]);
         assert!(
             accept_m2(&mut session, AgentState::WscM2Pending, CTRL, &output.cmdu).unwrap()[0]
                 .multi_ap
@@ -1508,9 +1620,279 @@ mod tests {
         // intentional-difference:teardown-m2-no-row em_configuration.cpp:4223-4227
         let output = build_m2(&m1, &identity(), &[], &mut ids, &mut random).unwrap();
         assert!(output.no_fronthaul_psk);
+        assert_eq!(output.sent_rows, [] as [usize; 0]);
         let result = accept_m2(&mut session, AgentState::WscM2Pending, CTRL, &output.cmdu).unwrap();
         assert_eq!(result.len(), 1);
         assert!(result[0].multi_ap.tear_down);
+    }
+
+    #[test]
+    fn admission_tear_down_matches_empty_haul_order_selection() {
+        let (mut session, frame, mut ids, mut random) = setup();
+        let (_, _, mut legacy_ids, mut legacy_random) = setup();
+        let m1 = parse_m1(&frame).unwrap();
+        let id = identity();
+        let output = build_tear_down_m2(&m1, &id, &mut ids, &mut random).unwrap();
+        let legacy = build_m2(&m1, &id, &[], &mut legacy_ids, &mut legacy_random).unwrap();
+        assert_eq!(output.cmdu, legacy.cmdu);
+        assert_eq!(wsc_payloads(&output.cmdu).len(), 1);
+        assert!(output.no_fronthaul_psk);
+        assert_eq!(output.sent_rows, [] as [usize; 0]);
+        assert_eq!(legacy.sent_rows, [] as [usize; 0]);
+        let bsses = accept_m2(&mut session, AgentState::WscM2Pending, CTRL, &output.cmdu).unwrap();
+        assert_eq!(bsses.len(), 1);
+        assert!(bsses[0].multi_ap.tear_down);
+        assert_eq!(bsses[0].haul_type, 0);
+    }
+
+    #[test]
+    fn admission_tear_down_rejects_zero_capacity_and_invalid_identity() {
+        let (_, frame, mut ids, mut random) = setup();
+        let mut m1 = parse_m1(&frame).unwrap();
+        let mut id = identity();
+        id.manufacturer = &[b'x'; 65];
+        assert_eq!(
+            build_tear_down_m2(&m1, &id, &mut ids, &mut random).unwrap_err(),
+            Error::Construction
+        );
+        m1.max_bss = 0;
+        assert_eq!(
+            build_tear_down_m2(&m1, &identity(), &mut ids, &mut random).unwrap_err(),
+            Error::NoBssCapacity
+        );
+    }
+
+    #[test]
+    fn build_m2_pins_upstream_haul_order_selection() {
+        let (mut session, frame, mut ids, mut random) = setup();
+        let m1 = parse_m1(&frame).unwrap();
+        // Upstream ba4180b:src/em/config/em_configuration.cpp:4205-4221 walks haul indices.
+        let output = build_m2(
+            &m1,
+            &identity(),
+            &out_of_haul_order_rows(),
+            &mut ids,
+            &mut random,
+        )
+        .unwrap();
+        assert_eq!(output.sent_rows, [2, 1]);
+        assert_m2_rows(&mut session, &output, &[(b"front", 0), (b"back", 1)]);
+    }
+
+    #[test]
+    fn list_order_keeps_the_first_rows_up_to_capacity() {
+        let (mut session, frame, mut ids, mut random) = setup();
+        let m1 = parse_m1(&frame).unwrap();
+        // intentional-difference:per-device-m2-selection: 0014 D5/D10 uses list order;
+        // ba4180b:src/em/config/em_configuration.cpp:4205-4221 walks haul indices.
+        let output = build_m2_in_list_order(
+            &m1,
+            &identity(),
+            &out_of_haul_order_rows(),
+            &mut ids,
+            &mut random,
+        )
+        .unwrap();
+        assert_eq!(output.sent_rows, [0, 1]);
+        assert_m2_rows(&mut session, &output, &[(b"hotspot", 4), (b"back", 1)]);
+    }
+
+    #[test]
+    fn list_order_warns_when_capacity_cuts_the_last_fronthaul_psk_row() {
+        let rows = [
+            row(&[0], b"sae", b"password", AUTH_SAE, true),
+            row(&[2], b"psk", b"password", AUTH_WPA2_PERSONAL, true),
+        ];
+        let expected: [(&[u8], u8); 2] = [(b"sae", 0), (b"psk", 2)];
+        for capacity in [1, 2] {
+            let mut p = params();
+            p.basic.max_bss = capacity;
+            let (mut session, frame, mut ids, mut random) = setup_for(&p);
+            let m1 = parse_m1(&frame).unwrap();
+            let output =
+                build_m2_in_list_order(&m1, &identity(), &rows, &mut ids, &mut random).unwrap();
+            let count = usize::from(capacity);
+            assert_eq!(output.sent_rows, [0, 1][..count]);
+            assert_eq!(output.no_fronthaul_psk, capacity == 1);
+            assert_m2_rows(&mut session, &output, &expected[..count]);
+        }
+    }
+
+    #[test]
+    fn list_order_sends_a_lone_hotspot_with_one_bss_slot() {
+        let mut p = params();
+        p.basic.max_bss = 1;
+        let (mut session, frame, mut ids, mut random) = setup_for(&p);
+        let output = build_m2_in_list_order(
+            &parse_m1(&frame).unwrap(),
+            &identity(),
+            &out_of_haul_order_rows()[..1],
+            &mut ids,
+            &mut random,
+        )
+        .unwrap();
+        assert_m2_rows(&mut session, &output, &[(b"hotspot", 4)]);
+    }
+
+    #[test]
+    fn list_order_skips_disabled_wrong_band_and_disallowed_auth_rows() {
+        let (mut session, frame, mut ids, mut random) = setup();
+        let mut m1 = parse_m1(&frame).unwrap();
+        m1.authentication_flags = AUTH_WPA2_PERSONAL;
+        let rows = [
+            row(&[0], b"disabled", b"password", AUTH_WPA2_PERSONAL, false),
+            NetworkSsid {
+                bands: &[FreqBand::BAND_6_GHZ],
+                ..row(&[4], b"wrong-band", b"password", AUTH_WPA2_PERSONAL, true)
+            },
+            row(&[1], b"disallowed", b"password", AUTH_FLAGS, true),
+            row(&[1], b"zero-auth", b"password", 0, true),
+            row(&[3], b"first", b"password", AUTH_WPA2_PERSONAL, true),
+            row(&[2], b"second", b"password", AUTH_WPA2_PERSONAL, true),
+        ];
+        let output =
+            build_m2_in_list_order(&m1, &identity(), &rows, &mut ids, &mut random).unwrap();
+        assert_eq!(output.sent_rows, [4, 5]);
+        assert_m2_rows(&mut session, &output, &[(b"first", 3), (b"second", 2)]);
+    }
+
+    #[test]
+    fn list_order_converts_open_on_six_ghz_only_if_m1_allows_sae() {
+        let mut p = params();
+        p.band = FreqBand::BAND_6_GHZ;
+        let rows = [NetworkSsid {
+            bands: &[FreqBand::BAND_6_GHZ],
+            ..row(
+                &[0],
+                b"six",
+                b"password",
+                authentication_type(b"Open"),
+                true,
+            )
+        }];
+        for flags in [AUTH_SAE, AUTH_WPA2_PERSONAL] {
+            let (mut session, frame, mut ids, mut random) = setup_for(&p);
+            let mut m1 = parse_m1(&frame).unwrap();
+            m1.authentication_flags = flags;
+            let output =
+                build_m2_in_list_order(&m1, &identity(), &rows, &mut ids, &mut random).unwrap();
+            let bsses =
+                accept_m2(&mut session, AgentState::WscM2Pending, CTRL, &output.cmdu).unwrap();
+            assert_eq!(bsses.len(), 1);
+            if flags == AUTH_SAE {
+                assert_eq!(bsses[0].ssid, b"six");
+                assert_eq!(bsses[0].authentication_type, AUTH_SAE);
+            } else {
+                assert_eq!(output.sent_rows, [] as [usize; 0]);
+                assert!(bsses[0].multi_ap.tear_down);
+            }
+        }
+    }
+
+    #[test]
+    fn list_order_sends_one_tear_down_when_nothing_is_selectable() {
+        let (mut session, frame, mut ids, mut random) = setup();
+        let m1 = parse_m1(&frame).unwrap();
+        let rows = [row(
+            &[0],
+            b"disabled",
+            b"password",
+            AUTH_WPA2_PERSONAL,
+            false,
+        )];
+        let output =
+            build_m2_in_list_order(&m1, &identity(), &rows, &mut ids, &mut random).unwrap();
+        assert!(output.no_fronthaul_psk);
+        assert_eq!(output.sent_rows, [] as [usize; 0]);
+        assert_eq!(wsc_payloads(&output.cmdu).len(), 1);
+        let bsses = accept_m2(&mut session, AgentState::WscM2Pending, CTRL, &output.cmdu).unwrap();
+        assert_eq!(bsses.len(), 1);
+        assert!(bsses[0].multi_ap.tear_down);
+        assert_eq!(bsses[0].haul_type, 0);
+    }
+
+    #[test]
+    fn list_order_rejects_zero_capacity_invalid_identity_and_invalid_haul_counts() {
+        let (_, frame, mut ids, mut random) = setup();
+        let mut m1 = parse_m1(&frame).unwrap();
+        let mut id = identity();
+        id.manufacturer = &[b'x'; 65];
+        let rows = [row(
+            &[0, 1],
+            b"disabled",
+            b"password",
+            AUTH_WPA2_PERSONAL,
+            false,
+        )];
+        m1.max_bss = 0;
+        assert_eq!(
+            build_m2_in_list_order(&m1, &id, &rows, &mut ids, &mut random).err(),
+            Some(Error::NoBssCapacity)
+        );
+        m1.max_bss = 1;
+        assert_eq!(
+            build_m2_in_list_order(&m1, &id, &[], &mut ids, &mut random).err(),
+            Some(Error::Construction)
+        );
+        for haul in [rows[0].haul_types, &[]] {
+            let rows = [row(
+                haul,
+                b"disabled",
+                b"password",
+                AUTH_WPA2_PERSONAL,
+                false,
+            )];
+            assert_eq!(
+                build_m2_in_list_order(&m1, &identity(), &rows, &mut ids, &mut random).err(),
+                Some(Error::Construction)
+            );
+        }
+    }
+
+    #[test]
+    fn list_order_sends_five_wsc_tlvs_and_honors_larger_capacity() {
+        // This builder-only check exercises the advertised capacity with six rows,
+        // which a validated device profile cannot supply.
+        let [hotspot, back, front] = out_of_haul_order_rows();
+        let rows = [
+            hotspot,
+            back,
+            row(&[3], b"configurator", b"password", AUTH_WPA2_PERSONAL, true),
+            front,
+            row(&[2], b"iot", b"password", AUTH_WPA2_PERSONAL, true),
+            row(&[0], b"extra", b"password", AUTH_WPA2_PERSONAL, true),
+        ];
+        let expected: [(&[u8], u8); 6] = [
+            (b"hotspot", 4),
+            (b"back", 1),
+            (b"configurator", 3),
+            (b"front", 0),
+            (b"iot", 2),
+            (b"extra", 0),
+        ];
+        for capacity in [5, 6] {
+            let mut p = params();
+            p.basic.max_bss = capacity;
+            let (mut session, frame, mut ids, mut random) = setup_for(&p);
+            let m1 = parse_m1(&frame).unwrap();
+            let output =
+                build_m2_in_list_order(&m1, &identity(), &rows, &mut ids, &mut random).unwrap();
+            assert_m2_rows(&mut session, &output, &expected[..usize::from(capacity)]);
+        }
+    }
+
+    #[test]
+    fn list_order_and_haul_order_encode_the_same_selection_identically() {
+        let (_, frame, mut legacy_ids, mut legacy_random) = setup();
+        let (_, _, mut list_ids, mut list_random) = setup();
+        let m1 = parse_m1(&frame).unwrap();
+        let [_, back, front] = out_of_haul_order_rows();
+        let rows = [front, back];
+        let legacy =
+            build_m2(&m1, &identity(), &rows, &mut legacy_ids, &mut legacy_random).unwrap();
+        let list = build_m2_in_list_order(&m1, &identity(), &rows, &mut list_ids, &mut list_random)
+            .unwrap();
+        assert_eq!(legacy.cmdu, list.cmdu);
     }
 
     #[test]
@@ -1554,6 +1936,7 @@ mod tests {
         let (mut session, frame, mut ids, mut random) = setup();
         let m1 = parse_m1(&frame).unwrap();
         let teardown = build_m2(&m1, &identity(), &[], &mut ids, &mut random).unwrap();
+        assert_eq!(teardown.sent_rows, [] as [usize; 0]);
         let normal = build_m2(
             &m1,
             &identity(),
