@@ -1,17 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Tests of `TransportHandler` with a real `LoopCore` and no sockets: the test plays the `Io` by
-//! calling `on_event` with what the sockets would report.
+//! Tests of `TransportHandler` with simulated socket events. The rig drives each pass and calls
+//! `on_event` with what the sockets would report.
 
 use std::io::ErrorKind;
 use std::time::{Duration, Instant};
 
-use em_event_loop::{HandlerId, LoopCore, SourceId, Turn};
 use em_types::MacAddr;
 
 use super::{
     RegistrationStep, TransportEvent, TransportHandler, TransportIoAction, TransportOutcome,
-    TransportPolicy, TransportSources,
+    TransportPolicy,
 };
 use crate::frame_splitter::Frame;
 use crate::wire::encode_sdu_frames;
@@ -19,13 +18,6 @@ use crate::{OutboundSdu, Sdu};
 
 const LOCAL: MacAddr = MacAddr::new([2, 0, 0, 0, 0, 0xaa]);
 const REMOTE: MacAddr = MacAddr::new([2, 0, 0, 0, 0, 0xbb]);
-
-const SOURCES: TransportSources = TransportSources {
-    read: SourceId(0),
-    registration: SourceId(1),
-    write: SourceId(2),
-    timer: HandlerId(0),
-};
 
 fn ms(count: u64) -> Duration {
     Duration::from_millis(count)
@@ -49,10 +41,9 @@ fn response(result: u8) -> Frame {
     Frame::Complete(body)
 }
 
-/// A handler, the loop it runs on and the clock the test moves. Every source has budget 1, so one
-/// pass is one turn per source and a test sees each step of the read source.
+/// A handler and the clock the test moves. A pass serves read, registration and write at most
+/// once each, in that order, then runs the timer if due.
 struct Rig {
-    loop_core: LoopCore<Instant>,
     handler: TransportHandler,
     now: Instant,
 }
@@ -64,33 +55,30 @@ impl Rig {
 
     fn with_policy(policy: TransportPolicy) -> Self {
         let now = Instant::now();
-        let mut loop_core = LoopCore::new(&[1, 1, 1], 1);
-        let handler = TransportHandler::new(policy, now, SOURCES, &mut loop_core);
-        Self {
-            loop_core,
-            handler,
-            now,
-        }
+        let handler = TransportHandler::new(policy, now);
+        Self { handler, now }
     }
 
-    /// One pass at the current time; returns the actions it produced.
+    /// Runs one pass at the current time and returns its actions.
     fn pass(&mut self) -> Vec<TransportIoAction> {
-        self.loop_core.begin_pass(self.now);
         let mut actions = Vec::new();
-        loop {
-            let turn = self.loop_core.next_turn();
-            if turn == Turn::PassDone {
-                return actions;
-            }
-            let served = self
-                .handler
-                .serve(turn, self.now, &mut self.loop_core, &mut actions);
-            assert!(served, "the handler refused its own turn {turn:?}");
+        if self.handler.read_ready() {
+            self.handler.serve_read(self.now, &mut actions);
         }
+        if self.handler.registration_ready() {
+            self.handler.serve_registration(self.now, &mut actions);
+        }
+        if self.handler.write_ready() {
+            self.handler.serve_write(self.now, &mut actions);
+        }
+        if self.handler.next_deadline().is_some_and(|d| d <= self.now) {
+            self.handler.tick(self.now, &mut actions);
+        }
+        actions
     }
 
     fn event(&mut self, event: TransportEvent) {
-        self.handler.on_event(event, &mut self.loop_core);
+        self.handler.on_event(event);
     }
 
     fn advance(&mut self, by: Duration) {
@@ -114,14 +102,12 @@ impl Rig {
 
     fn send(&mut self, sdu: Sdu) {
         let session = self.handler.link().session;
-        self.handler
-            .send(self.now, OutboundSdu { session, sdu }, &mut self.loop_core);
+        self.handler.send(self.now, OutboundSdu { session, sdu });
     }
 
     fn stop(&mut self) -> Vec<TransportIoAction> {
         let mut actions = Vec::new();
-        self.handler
-            .stop(self.now, &mut self.loop_core, &mut actions);
+        self.handler.stop(self.now, &mut actions);
         actions
     }
 }
@@ -269,7 +255,7 @@ fn wrote_is_judged_at_the_time_the_write_was_issued() {
     rig.event(TransportEvent::Wrote(5));
 
     assert_eq!(
-        rig.loop_core.next_deadline(),
+        rig.handler.next_deadline(),
         Some(issued_at + Duration::from_secs(5))
     );
     assert_eq!(rig.pass(), [TransportIoAction::CloseSession]);
@@ -416,21 +402,4 @@ fn a_stop_while_disconnected_finishes_at_once() {
     let mut rig = Rig::new();
     assert_eq!(rig.stop(), []);
     assert_eq!(rig.handler.outcome(), Some(TransportOutcome::Stopped));
-}
-
-#[test]
-fn a_foreign_turn_is_not_served() {
-    let mut rig = Rig::new();
-    let mut actions: Vec<TransportIoAction> = Vec::new();
-    for turn in [
-        Turn::Serve(SourceId(7)),
-        Turn::Deadline(HandlerId(7)),
-        Turn::PassDone,
-    ] {
-        assert!(
-            !rig.handler
-                .serve(turn, rig.now, &mut rig.loop_core, &mut actions)
-        );
-    }
-    assert_eq!(actions, []);
 }

@@ -1,22 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `TransportHandler`: composes [`TransportCore`] into an `em-event-loop` application (0016 D2,
-//! D3b; step 4b-3).
+//! [`TransportHandler`] adapts [`TransportCore`] to socket events and actions (0019 R2, R3).
 //!
-//! Synchronous, no tokio (0016 D1). A role crate owns one handler, gives it the ids of the loop
-//! sources and the timer it serves ([`TransportSources`]), passes every [`TransportEvent`] its `Io`
-//! reports to [`TransportHandler::on_event`], and passes every loop turn to
-//! [`TransportHandler::serve`]. What the `Io` must do comes out as [`TransportIoAction`]s.
+//! The handler is synchronous (0016 D1). Its owner passes socket events to
+//! [`TransportHandler::on_event`] and drives the handler in its own pass. The owner checks
+//! readiness before each serve call and calls [`TransportHandler::tick`] when
+//! [`TransportHandler::next_deadline`] is at or before the pass time. The order and budgets are
+//! the owner's policy (0016 D3b). The serve methods and `tick` emit [`TransportIoAction`]s.
 //!
-//! # Sources
+//! # Readiness and serving
 //!
-//! | Source | Ready when | One turn |
+//! | Query | Ready when | Serve method |
 //! |---|---|---|
-//! | `read` | a frame is in the splitter, a read ended, or a read may be armed | handles one frame, or the end of the stream; arms the next read |
-//! | `registration` | a registration result is stored | gives it to the core |
-//! | `write` | a write failed, or no write is in flight and the core has a chunk | emits one `Write`, or handles the failure |
-//!
-//! The timer handler runs [`TransportCore::tick`].
+//! | [`TransportHandler::read_ready`] | a frame is in the splitter, a read ended, or a read may be armed | [`TransportHandler::serve_read`] handles one frame or the end of the stream and arms a read when needed |
+//! | [`TransportHandler::registration_ready`] | a registration result is stored | [`TransportHandler::serve_registration`] gives the result to the core |
+//! | [`TransportHandler::write_ready`] | a write failed, or no write is in flight and the core has a chunk | [`TransportHandler::serve_write`] emits one `Write` or handles the failure |
 //!
 //! # Reads are armed
 //!
@@ -42,8 +40,6 @@
 use std::io;
 use std::time::Instant;
 
-use em_event_loop::{HandlerId, LoopCore, SourceId, Turn};
-
 use crate::frame_splitter::Frame;
 use crate::transport_core::{
     RegistrationStep, TransportAction, TransportCore, TransportOutcome, TransportPolicy,
@@ -56,19 +52,6 @@ use crate::{LinkState, OutboundSdu, Sdu, TransportCounters};
     reason = "tests build inputs with the real clock; 0016 U27 allows test modules"
 )]
 mod tests;
-
-/// The loop sources and the timer a [`TransportHandler`] serves. The role picks the ids.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TransportSources {
-    /// The data-socket read (budget: 64 frames per pass, 0016 D3b).
-    pub read: SourceId,
-    /// The registration verdict (budget 1).
-    pub registration: SourceId,
-    /// The data-socket write (budget 1: one `Write` per pass).
-    pub write: SourceId,
-    /// The transport timers.
-    pub timer: HandlerId,
-}
 
 /// What the `Io` reports about the sockets.
 #[derive(Debug, PartialEq, Eq)]
@@ -110,7 +93,7 @@ pub enum TransportIoAction {
     Write(Vec<u8>),
 }
 
-/// A stored registration result, handled on the registration turn.
+/// A stored registration result, handled by [`TransportHandler::serve_registration`].
 #[derive(Debug)]
 enum RegistrationResult {
     Frame(Frame),
@@ -120,11 +103,10 @@ enum RegistrationResult {
     },
 }
 
-/// The transport as one application of the event loop. See the module docs.
+/// Synchronous transport state driven by the owner's pass. See the module docs.
 #[derive(Debug)]
 pub struct TransportHandler {
     core: TransportCore,
-    sources: TransportSources,
     registration: Option<RegistrationResult>,
     read_ended: bool,
     write_failed: bool,
@@ -132,24 +114,17 @@ pub struct TransportHandler {
     read_armed: bool,
     /// The time of the pass that emitted the `Write` that is in flight.
     write_issued_at: Option<Instant>,
-    /// The time of the last pass this handler served, for the readiness of the write source.
+    /// The time of the last serve or tick call, used to check write readiness.
     last_now: Instant,
     outcome: Option<TransportOutcome>,
 }
 
 impl TransportHandler {
-    /// A handler whose core wants to connect at `now`. Sets the timer deadline in `loop_core`, so
-    /// the first pass at or after `now` connects.
+    /// A handler whose initial deadline is `now`, so the first due tick starts a connection.
     #[must_use]
-    pub fn new(
-        policy: TransportPolicy,
-        now: Instant,
-        sources: TransportSources,
-        loop_core: &mut LoopCore<Instant>,
-    ) -> Self {
-        let handler = Self {
+    pub fn new(policy: TransportPolicy, now: Instant) -> Self {
+        Self {
             core: TransportCore::new(policy, now),
-            sources,
             registration: None,
             read_ended: false,
             write_failed: false,
@@ -157,9 +132,7 @@ impl TransportHandler {
             write_issued_at: None,
             last_now: now,
             outcome: None,
-        };
-        handler.refresh(loop_core);
-        handler
+        }
     }
 
     // ----- the role's view -----
@@ -194,29 +167,21 @@ impl TransportHandler {
     }
 
     /// The role has an SDU to send (see [`TransportCore::send`]).
-    pub fn send(&mut self, now: Instant, outbound: OutboundSdu, loop_core: &mut LoopCore<Instant>) {
+    pub fn send(&mut self, now: Instant, outbound: OutboundSdu) {
         self.core.send(now, outbound);
-        self.refresh(loop_core);
     }
 
     /// The role is gone (see [`TransportCore::stop`]).
-    pub fn stop<A: From<TransportIoAction>>(
-        &mut self,
-        now: Instant,
-        loop_core: &mut LoopCore<Instant>,
-        actions: &mut Vec<A>,
-    ) {
+    pub fn stop<A: From<TransportIoAction>>(&mut self, now: Instant, actions: &mut Vec<A>) {
         let mut core_actions = Vec::new();
         self.core.stop(now, &mut core_actions);
         self.route(&core_actions, actions);
-        self.refresh(loop_core);
     }
 
-    // ----- the loop's view -----
+    // ----- the owner's pass -----
 
-    /// Takes what the `Io` reported. Needs no time: results that the core judges by time are
-    /// stored and handled on their turn.
-    pub fn on_event(&mut self, event: TransportEvent, loop_core: &mut LoopCore<Instant>) {
+    /// Records a socket event. Write progress uses the time the write was issued.
+    pub fn on_event(&mut self, event: TransportEvent) {
         match event {
             TransportEvent::Registered(frame) => {
                 self.registration = Some(RegistrationResult::Frame(frame));
@@ -247,43 +212,36 @@ impl TransportHandler {
                 self.write_failed = true;
             }
         }
-        self.refresh(loop_core);
     }
 
-    /// Serves `turn` if it is one of the transport's. Returns false for any other turn.
-    pub fn serve<A: From<TransportIoAction>>(
-        &mut self,
-        turn: Turn,
-        now: Instant,
-        loop_core: &mut LoopCore<Instant>,
-        actions: &mut Vec<A>,
-    ) -> bool {
-        match turn {
-            Turn::Serve(source) if source == self.sources.read => {
-                self.last_now = now;
-                self.serve_read(now, actions);
-            }
-            Turn::Serve(source) if source == self.sources.registration => {
-                self.last_now = now;
-                self.serve_registration(now, actions);
-            }
-            Turn::Serve(source) if source == self.sources.write => {
-                self.last_now = now;
-                self.serve_write(now, actions);
-            }
-            Turn::Deadline(handler) if handler == self.sources.timer => {
-                self.last_now = now;
-                let mut core_actions = Vec::new();
-                self.core.tick(now, &mut core_actions);
-                self.route(&core_actions, actions);
-            }
-            Turn::Serve(_) | Turn::Deadline(_) | Turn::PassDone => return false,
-        }
-        self.refresh(loop_core);
-        true
+    /// True when there is a frame or read end to handle, or a read can be armed.
+    #[must_use]
+    pub fn read_ready(&self) -> bool {
+        self.core.read_ready() || self.read_ended || self.read_wanted()
     }
 
-    fn serve_read<A: From<TransportIoAction>>(&mut self, now: Instant, actions: &mut Vec<A>) {
+    /// True when a registration result is waiting.
+    #[must_use]
+    pub fn registration_ready(&self) -> bool {
+        self.registration.is_some()
+    }
+
+    /// True when a write failed or a new write was ready at the last serve or tick time.
+    #[must_use]
+    pub fn write_ready(&self) -> bool {
+        self.write_failed
+            || (self.write_issued_at.is_none() && self.core.write_ready(self.last_now))
+    }
+
+    /// The next transport deadline, if one is set.
+    #[must_use]
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.core.next_deadline()
+    }
+
+    /// Handles one frame or a read end and arms the next read when needed.
+    pub fn serve_read<A: From<TransportIoAction>>(&mut self, now: Instant, actions: &mut Vec<A>) {
+        self.last_now = now;
         if self.read_ended {
             self.read_ended = false;
             let mut core_actions = Vec::new();
@@ -298,11 +256,13 @@ impl TransportHandler {
         }
     }
 
-    fn serve_registration<A: From<TransportIoAction>>(
+    /// Gives the stored registration result to the core.
+    pub fn serve_registration<A: From<TransportIoAction>>(
         &mut self,
         now: Instant,
         actions: &mut Vec<A>,
     ) {
+        self.last_now = now;
         let Some(result) = self.registration.take() else {
             return;
         };
@@ -319,7 +279,9 @@ impl TransportHandler {
         self.route(&core_actions, actions);
     }
 
-    fn serve_write<A: From<TransportIoAction>>(&mut self, now: Instant, actions: &mut Vec<A>) {
+    /// Handles a write failure or emits one write for the next chunk.
+    pub fn serve_write<A: From<TransportIoAction>>(&mut self, now: Instant, actions: &mut Vec<A>) {
+        self.last_now = now;
         if self.write_failed {
             self.write_failed = false;
             let mut core_actions = Vec::new();
@@ -337,6 +299,14 @@ impl TransportHandler {
         self.core.write_issued();
         self.write_issued_at = Some(now);
         actions.push(TransportIoAction::Write(chunk).into());
+    }
+
+    /// Processes the transport timers due at `now`.
+    pub fn tick<A: From<TransportIoAction>>(&mut self, now: Instant, actions: &mut Vec<A>) {
+        self.last_now = now;
+        let mut core_actions = Vec::new();
+        self.core.tick(now, &mut core_actions);
+        self.route(&core_actions, actions);
     }
 
     /// True when a read may be armed now.
@@ -369,20 +339,5 @@ impl TransportHandler {
         self.write_failed = false;
         self.read_armed = false;
         self.write_issued_at = None;
-    }
-
-    /// Sets the timer deadline and the ready flags from the core's state.
-    fn refresh(&self, loop_core: &mut LoopCore<Instant>) {
-        loop_core.set_deadline(self.sources.timer, self.core.next_deadline());
-        loop_core.set_ready(
-            self.sources.read,
-            self.core.read_ready() || self.read_ended || self.read_wanted(),
-        );
-        loop_core.set_ready(self.sources.registration, self.registration.is_some());
-        loop_core.set_ready(
-            self.sources.write,
-            self.write_failed
-                || (self.write_issued_at.is_none() && self.core.write_ready(self.last_now)),
-        );
     }
 }

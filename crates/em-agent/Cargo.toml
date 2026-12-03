@@ -16,7 +16,6 @@ em-orch = { path = "../em-orch" }
 em-core = { path = "../em-core" }
 em-crypto = { path = "../em-crypto" }
 em-transport = { path = "../em-transport" }
-em-event-loop = { path = "../em-event-loop" }
 em-utils = { path = "../em-utils" }
 tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "signal", "macros", "time", "sync"] }
 tracing = { version = "0.1.44", default-features = false }

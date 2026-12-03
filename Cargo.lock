@@ -250,7 +250,6 @@ dependencies = [
  "em-cmd",
  "em-core",
  "em-crypto",
- "em-event-loop",
  "em-msg",
  "em-orch",
  "em-transport",
@@ -316,7 +315,6 @@ dependencies = [
  "em-crypto",
  "em-db",
  "em-dm",
- "em-event-loop",
  "em-msg",
  "em-orch",
  "em-transport",
@@ -351,10 +349,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "em-event-loop"
-version = "0.1.0"
-
-[[package]]
 name = "em-msg"
 version = "0.1.0"
 dependencies = [
@@ -375,7 +369,6 @@ dependencies = [
 name = "em-transport"
 version = "0.1.0"
 dependencies = [
- "em-event-loop",
  "em-msg",
  "em-types",
  "tokio",

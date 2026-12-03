@@ -17,5 +17,6 @@ __pycache__/
 
 # Never commit: local assistant config, specs, scratch artifacts
 .claude/
+.opencode/
 CLAUDE.md
 *.pdf

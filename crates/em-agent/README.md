@@ -134,13 +134,15 @@ cargo run -p em-agent --release -- \
 
 ### The loop (`src/actor.rs`)
 
-One `em-event-loop` loop per process (0016 D2, D3b) drives two handlers: the transport
-(`TransportHandler`, `em-transport`) and `AgentCore`. The sources, in order: the data socket
-read (up to 64 frames per pass), the registration, the application channel (platform
-confirmations, and the stop), a received SDU for the role (one per pass), and the data socket
-write. The timers are the transport's and the role's `next_deadline()`.
+One tokio loop per process uses `em_transport::run_loop` to drive the agent's pass
+(note [0019](../../docs/0019-loop-on-tokio.md) R2, R5 and 0016 D3b). Each pass checks readiness
+before serving data socket reads (up to 64 frames), registration, the application channel
+(platform confirmations and stop), a received SDU for the role, and the data socket write,
+in that order. Each source after reads is served at most once. The pass then runs each due
+timer once, transport first and role second. `run_loop` performs the pass's actions before
+yielding if work is ready or waiting for an event or deadline.
 
-- **Link changes.** After every turn the loop compares the transport's link with the one the
+- **Link changes.** After each service in the pass the loop compares the transport's link with the one the
   role was last told, and tells the role the difference in order. A new session of a registered
   link gives `unregistered()` and then `registered()`, also when the loop never saw the link
   lost in between.
@@ -180,7 +182,8 @@ platform, whose single confirmation lets the agent answer a Topology Query.
 The unit tests in `src/actor.rs` check the link-change function on its own (including a
 loss the loop never saw), a role frame reaching the transport, the reconnect order, a changed
 AL MAC, the role getting no input after the stop, and a stop with a frame in flight (within
-1 s), on a real `LoopCore` with a clock the test moves.
+1 s). The harness drives the pass with a test clock to check the read budget, a due role timer
+with reads still pending, and a write produced by a received SDU in the same pass.
 
 The core tests (`src/tests.rs`, virtual time) add a scripted controller that builds M2 with
 `em_core::wsc::build_m2`: two radios through to `topo_synchronized`, one lost M2 and the

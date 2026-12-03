@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The controller on the event loop (0016 D2, D3b; D8 step 5): one `LoopCore` per process whose
-//! handlers are the transport ([`TransportHandler`]) and the role ([`CtrlCore`]). The app below
-//! moves the transport's received SDUs into the core and the core's frames into the transport.
+//! The controller runs one tokio loop per process (0016 D2, D3b; 0019 R5). The app owns the
+//! transport ([`TransportHandler`]) and the role ([`CtrlCore`]). Each pass
+//! moves received SDUs into the core and the core's frames back into the transport.
 //! All protocol logic is in the core.
 //!
 //! # Stop
@@ -13,7 +13,7 @@
 //!
 //! # Link changes
 //!
-//! After every turn the app compares the transport's link with what the role was last told and
+//! After each service in a pass, the app compares the transport's link with what the role was last told and
 //! tells it the difference in order ([`link_changes`]). A reconnect always gives `unregistered()`
 //! before `registered()`, even if the loop never saw the state in between (0016 D5).
 
@@ -24,37 +24,17 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use em_dm::NetworkSsidInfo;
-use em_event_loop::{App, HandlerId, LoopCore, SourceId, Turn, run as run_event_loop};
 use em_transport::{
-    IoAction, IoEvent, LinkState, OutboundSdu, Role, Sdu, TransportConfig, TransportError,
-    TransportHandler, TransportIo, TransportPolicy, TransportSources,
+    IoAction, IoEvent, LinkState, LoopApp, OutboundSdu, Role, Sdu, TransportConfig, TransportError,
+    TransportHandler, TransportIo, TransportPolicy,
 };
 use em_types::MacAddr;
 use tokio::sync::mpsc;
 
 use crate::{AlMacChanged, CtrlCore, Frame};
 
-/// The sources of the loop, in the order of 0016 D3b.
-const READ: SourceId = SourceId(0);
-const REGISTRATION: SourceId = SourceId(1);
-const APPLICATION: SourceId = SourceId(2);
-const RECEIVED: SourceId = SourceId(3);
-const WRITE: SourceId = SourceId(4);
-
-/// The timers of the loop.
-const TRANSPORT_TIMER: HandlerId = HandlerId(0);
-const ROLE_TIMER: HandlerId = HandlerId(1);
-const HANDLER_COUNT: usize = 2;
-
-/// Source budgets, in the order of the ids above (0016 D3b): 64 frames, then one turn each.
-const BUDGETS: [usize; 5] = [64, 1, 1, 1, 1];
-
-const TRANSPORT_SOURCES: TransportSources = TransportSources {
-    read: READ,
-    registration: REGISTRATION,
-    write: WRITE,
-    timer: TRANSPORT_TIMER,
-};
+/// Maximum read services per pass (0016 D3b, 0019 R2).
+const READ_BUDGET: usize = 64;
 
 /// What the controller needs.
 #[derive(Debug)]
@@ -138,6 +118,7 @@ struct CtrlApp {
     al_mac: Option<MacAddr>,
     /// The application channel is closed: the stop signal, until the application source serves it.
     application_closed: bool,
+    application_ready: bool,
     /// The stop signal was served: the role gets no further input.
     stopping: bool,
     /// A registration returned a different AL MAC: the loop ends at once.
@@ -145,21 +126,16 @@ struct CtrlApp {
 }
 
 impl CtrlApp {
-    fn new(role: CtrlCore, now: Instant, loop_core: &mut LoopCore<Instant>) -> Self {
-        let handler = TransportHandler::new(
-            TransportPolicy::easymesh(),
-            now,
-            TRANSPORT_SOURCES,
-            loop_core,
-        );
-        // The first turn of the application source arms the first receive.
-        loop_core.set_ready(APPLICATION, true);
+    fn new(role: CtrlCore, now: Instant) -> Self {
+        let handler = TransportHandler::new(TransportPolicy::easymesh(), now);
         Self {
             role,
             handler,
             told: LinkState::default(),
             al_mac: None,
             application_closed: false,
+            // The application source arms the first receive in the first pass.
+            application_ready: true,
             stopping: false,
             fatal: None,
         }
@@ -170,17 +146,16 @@ impl CtrlApp {
         !self.stopping && self.fatal.is_none()
     }
 
-    /// Sets what depends on the role after an event or a turn: the received source and the role
-    /// timer. Both are off while the role is not active.
-    fn refresh(&self, loop_core: &mut LoopCore<Instant>) {
-        let active = self.role_is_active();
-        loop_core.set_ready(RECEIVED, active && self.handler.received_ready());
-        let deadline = if active {
+    fn received_ready(&self) -> bool {
+        self.role_is_active() && self.handler.received_ready()
+    }
+
+    fn role_deadline(&self) -> Option<Instant> {
+        if self.role_is_active() {
             self.role.next_deadline()
         } else {
             None
-        };
-        loop_core.set_deadline(ROLE_TIMER, deadline);
+        }
     }
 
     /// Tells the role about the link changes since the last time (0011 A5).
@@ -222,7 +197,7 @@ impl CtrlApp {
     /// Puts each frame into the outbound buffer of the current session, stamped with the
     /// recorded AL MAC (0012 D9). A frame of a dead session is dropped and counted by the
     /// transport.
-    fn send_frames(&mut self, now: Instant, frames: Vec<Frame>, loop_core: &mut LoopCore<Instant>) {
+    fn send_frames(&mut self, now: Instant, frames: Vec<Frame>) {
         if frames.is_empty() {
             return;
         }
@@ -239,83 +214,121 @@ impl CtrlApp {
                     cmdu: frame.cmdu,
                 },
             };
-            self.handler.send(now, outbound, loop_core);
+            self.handler.send(now, outbound);
         }
     }
 
-    fn serve_application(
-        &mut self,
-        now: Instant,
-        loop_core: &mut LoopCore<Instant>,
-        actions: &mut Vec<IoAction>,
-    ) {
+    fn serve_application(&mut self, now: Instant, actions: &mut Vec<IoAction>) {
+        self.application_ready = false;
         if self.application_closed {
             self.stopping = true;
-            self.handler.stop(now, loop_core, actions);
+            self.handler.stop(now, actions);
             // No receive is armed again.
             return;
         }
         actions.push(IoAction::RecvApp);
     }
 
-    fn serve_received(&mut self, now: Instant, loop_core: &mut LoopCore<Instant>) {
-        if !self.role_is_active() {
-            return;
-        }
+    fn serve_received(&mut self, now: Instant) {
         let Some(sdu) = self.handler.take_received() else {
             return;
         };
         let frames = self.role.received(sdu.remote, &sdu.cmdu, now);
-        self.send_frames(now, frames, loop_core);
+        self.send_frames(now, frames);
     }
 
-    fn serve_role_timer(&mut self, now: Instant, loop_core: &mut LoopCore<Instant>) {
-        if !self.role_is_active() {
-            return;
-        }
+    fn serve_role_timer(&mut self, now: Instant) {
         let frames = self.role.tick(now);
-        self.send_frames(now, frames, loop_core);
+        self.send_frames(now, frames);
     }
 }
 
-impl App<Instant> for CtrlApp {
-    type Event = IoEvent<Infallible>;
-    type Action = IoAction;
-
-    fn on_event(&mut self, event: Self::Event, loop_core: &mut LoopCore<Instant>) {
+impl LoopApp<Infallible> for CtrlApp {
+    fn on_event(&mut self, event: IoEvent<Infallible>) {
         match event {
-            IoEvent::Transport(event) => self.handler.on_event(event, loop_core),
+            IoEvent::Transport(event) => self.handler.on_event(event),
             // The channel carries no values.
             IoEvent::App(never) => match never {},
             IoEvent::AppClosed => {
                 self.application_closed = true;
-                loop_core.set_ready(APPLICATION, true);
+                self.application_ready = true;
             }
         }
     }
 
-    fn serve(
-        &mut self,
-        turn: Turn,
-        now: Instant,
-        loop_core: &mut LoopCore<Instant>,
-        actions: &mut Vec<IoAction>,
-    ) {
-        // The driver checks `finished()` only after the pass. A turn served after the end could
-        // stop the transport again, or hide its outcome behind a stop that was not asked for.
-        if self.finished() {
-            return;
-        }
-        if !self.handler.serve(turn, now, loop_core, actions) {
-            match turn {
-                Turn::Serve(APPLICATION) => self.serve_application(now, loop_core, actions),
-                Turn::Serve(RECEIVED) => self.serve_received(now, loop_core),
-                Turn::Deadline(ROLE_TIMER) => self.serve_role_timer(now, loop_core),
-                Turn::Serve(_) | Turn::Deadline(_) | Turn::PassDone => {}
+    /// Serves ready sources in 0016 D3b order, then due timers. Read is budgeted at 64 and
+    /// every other source at one (0019 R2, scheduler rules at `3d7eb2d`).
+    fn pass(&mut self, now: Instant, actions: &mut Vec<IoAction>) {
+        // Check finished before each service. Work after the end could hide the transport's
+        // outcome behind a stop that was not asked for.
+        let mut reads = 0;
+        while reads < READ_BUDGET && self.handler.read_ready() {
+            if self.finished() {
+                return;
             }
+            self.handler.serve_read(now, actions);
+            self.sync_link();
+            reads += 1;
         }
-        self.sync_link();
-        self.refresh(loop_core);
+        if self.handler.registration_ready() {
+            if self.finished() {
+                return;
+            }
+            self.handler.serve_registration(now, actions);
+            self.sync_link();
+        }
+        if self.application_ready {
+            if self.finished() {
+                return;
+            }
+            self.serve_application(now, actions);
+            self.sync_link();
+        }
+        if self.received_ready() {
+            if self.finished() {
+                return;
+            }
+            self.serve_received(now);
+            self.sync_link();
+        }
+        if self.handler.write_ready() {
+            if self.finished() {
+                return;
+            }
+            self.handler.serve_write(now, actions);
+            self.sync_link();
+        }
+        if self.handler.next_deadline().is_some_and(|due| due <= now) {
+            if self.finished() {
+                return;
+            }
+            self.handler.tick(now, actions);
+            self.sync_link();
+        }
+        if self.role_deadline().is_some_and(|due| due <= now) {
+            if self.finished() {
+                return;
+            }
+            self.serve_role_timer(now);
+            self.sync_link();
+        }
+    }
+
+    fn has_ready_source(&self) -> bool {
+        !self.finished()
+            && (self.handler.read_ready()
+                || self.handler.registration_ready()
+                || self.application_ready
+                || self.received_ready()
+                || self.handler.write_ready())
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.handler
+            .next_deadline()
+            .into_iter()
+            .chain(self.role_deadline())
+            .min()
     }
 
     fn finished(&self) -> bool {
@@ -355,15 +368,14 @@ pub async fn run(config: CtrlConfig, stop: impl Future<Output = ()>) -> Result<(
     let transport_config =
         TransportConfig::new(config.control_path, config.data_path, Role::Controller);
     let mut io = TransportIo::new(&transport_config, application_events);
-    let mut loop_core = LoopCore::new(&BUDGETS, HANDLER_COUNT);
     let now = tokio::time::Instant::now().into_std();
     let role = CtrlCore::new(config.networks, config.drop_first_m2);
-    let mut app = CtrlApp::new(role, now, &mut loop_core);
+    let mut app = CtrlApp::new(role, now);
 
     // Both futures run in this task. The stop future ends at the stop; the loop goes on until
     // the transport has finished, so only the loop ends this block.
     {
-        let event_loop = run_event_loop(&mut loop_core, &mut io, &mut app);
+        let event_loop = em_transport::run_loop(&mut io, &mut app);
         let closer = close_application_on_stop(sender, stop);
         tokio::pin!(event_loop, closer);
         let mut waiting_for_stop = true;
@@ -396,10 +408,10 @@ pub async fn run(config: CtrlConfig, stop: impl Future<Output = ()>) -> Result<(
 // Tests moved or retired by step 5 (0016 D8 step 5), with their replacements:
 //
 // * `sync_link_returns_the_state_it_copied` (unit): retired. The actor no longer copies a
-//   watch value; `CtrlApp::sync_link` reads `handler.link()` in the same turn. Replaced by
+//   watch value; `CtrlApp::sync_link` reads `handler.link()` immediately after service. Replaced by
 //   `link_changes_*` (the pure function) and `a_reconnect_tells_the_role_unregistered_then_registered`.
 // * `frames_are_stamped_with_the_synced_session` (unit): retired. A frame is stamped when it is
-//   handed to the transport, from the link the role was told in the same turn. Replaced by
+//   handed to the transport, from the link the role was told about during the pass. Replaced by
 //   `a_role_frame_lands_in_the_transport` (the frame is accepted into the session, not dropped
 //   and counted) and `tests/actor.rs`
 //   `a_search_is_answered_with_a_response_for_the_current_session`.
@@ -425,18 +437,17 @@ mod tests {
     use em_core::wsc::{self, Identity, M1Params, Session};
     use em_crypto::rand::OsRandom;
     use em_db::load_reset_str;
-    use em_event_loop::{App, LoopCore, Turn};
     use em_msg::bodies::{
         ApRadioAdvancedCapabilities, ApRadioBasicCapabilities, BasicOperatingClass,
         Profile2ApCapability,
     };
     use em_transport::{
-        Frame, IoAction, IoEvent, LinkState, TransportEvent, TransportIoAction, TransportOutcome,
-        TransportPolicy,
+        Frame, IoAction, IoEvent, LinkState, LoopApp, TransportEvent, TransportIoAction,
+        TransportOutcome, TransportPolicy,
     };
     use em_types::{FreqBand, MacAddr};
 
-    use super::{BUDGETS, CtrlApp, HANDLER_COUNT, LinkChange, link_changes};
+    use super::{CtrlApp, LinkChange, link_changes};
     use crate::{CtrlCore, PROTO_IDLE};
 
     use std::time::Instant;
@@ -508,10 +519,8 @@ mod tests {
         );
     }
 
-    /// The app, a real `LoopCore` and the clock the test moves. The test plays the `Io`: it
-    /// reports what the sockets would report.
+    /// Runs the app's pass with a clock the test moves and events from simulated I/O.
     struct Rig {
-        loop_core: LoopCore<Instant>,
         app: CtrlApp,
         now: Instant,
     }
@@ -529,31 +538,19 @@ mod tests {
 
         fn with_role(role: CtrlCore) -> Self {
             let now = Instant::now();
-            let mut loop_core = LoopCore::new(&BUDGETS, HANDLER_COUNT);
-            let app = CtrlApp::new(role, now, &mut loop_core);
-            Self {
-                loop_core,
-                app,
-                now,
-            }
+            let app = CtrlApp::new(role, now);
+            Self { app, now }
         }
 
         /// One pass at the current time; returns the actions it produced.
         fn pass(&mut self) -> Vec<IoAction> {
-            self.loop_core.begin_pass(self.now);
             let mut actions = Vec::new();
-            loop {
-                let turn = self.loop_core.next_turn();
-                if turn == Turn::PassDone {
-                    return actions;
-                }
-                self.app
-                    .serve(turn, self.now, &mut self.loop_core, &mut actions);
-            }
+            self.app.pass(self.now, &mut actions);
+            actions
         }
 
         fn event(&mut self, event: IoEvent<Infallible>) {
-            self.app.on_event(event, &mut self.loop_core);
+            self.app.on_event(event);
         }
 
         fn transport_event(&mut self, event: TransportEvent) {
@@ -564,7 +561,7 @@ mod tests {
             self.now += by;
         }
 
-        /// Connects, registers with `al_mac` and arms the first read.
+        /// Connects and registers with `al_mac`. The next pass can arm the first read.
         fn register(&mut self, al_mac: MacAddr) {
             let first = self.pass();
             assert!(first.contains(&IoAction::Transport(TransportIoAction::Connect)));
@@ -613,14 +610,26 @@ mod tests {
         }
 
         fn receive_cmdu(&mut self, cmdu: &[u8]) {
-            let mut body = AL_MAC.octets().to_vec();
-            body.extend_from_slice(&AGENT.octets());
-            body.extend_from_slice(&[0, 1, 0]);
-            body.extend_from_slice(cmdu);
-            let mut frame = u32::try_from(body.len()).unwrap().to_be_bytes().to_vec();
-            frame.extend_from_slice(&body);
-            self.transport_event(TransportEvent::Bytes(frame));
+            self.transport_event(TransportEvent::Bytes(sdu_bytes(cmdu)));
         }
+
+        /// Delivers 65 complete SDUs in one socket event after a read was armed.
+        fn deliver_read_backlog(&mut self) {
+            // The controller ignores Topology Queries, leaving any output to the role timer.
+            let query = em_core::topology::build_query(&mut MsgIdCounter::new()).unwrap();
+            self.transport_event(TransportEvent::Bytes(sdu_bytes(&query).repeat(65)));
+        }
+    }
+
+    /// One unfragmented AL-SAP data frame, as in `tests/support/mod.rs` `write_sdu`.
+    fn sdu_bytes(cmdu: &[u8]) -> Vec<u8> {
+        let mut body = AL_MAC.octets().to_vec();
+        body.extend_from_slice(&AGENT.octets());
+        body.extend_from_slice(&[0, 1, 0]);
+        body.extend_from_slice(cmdu);
+        let mut frame = u32::try_from(body.len()).unwrap().to_be_bytes().to_vec();
+        frame.extend_from_slice(&body);
+        frame
     }
 
     fn m1_cmdu() -> Vec<u8> {
@@ -682,6 +691,90 @@ mod tests {
         actions
             .iter()
             .any(|action| matches!(action, IoAction::Transport(TransportIoAction::Write(_))))
+    }
+
+    #[test]
+    fn pass_serves_at_most_64_frames_of_the_read_source() {
+        let mut rig = Rig::new();
+        rig.register(AL_MAC);
+        assert!(
+            rig.pass()
+                .contains(&IoAction::Transport(TransportIoAction::Read))
+        );
+        rig.deliver_read_backlog();
+
+        rig.pass();
+        assert_eq!(rig.app.handler.counters().sdus_received, 64);
+
+        rig.pass();
+        assert_eq!(rig.app.handler.counters().sdus_received, 65);
+    }
+
+    #[test]
+    fn a_due_role_deadline_runs_while_the_read_source_stays_ready() {
+        let mut rig = Rig::with_network();
+        rig.register(AL_MAC);
+        assert!(
+            rig.pass()
+                .contains(&IoAction::Transport(TransportIoAction::Read))
+        );
+        let m2_pass = rig.receive_search_then_m1();
+        assert!(has_write(&m2_pass), "no M2 after the M1");
+        rig.finish_writes(&m2_pass);
+        assert!(
+            !rig.app.handler.write_ready(),
+            "outbound queue must be empty"
+        );
+        rig.advance(PROTO_IDLE);
+        assert!(rig.app.role_deadline().is_some_and(|due| due <= rig.now));
+        rig.deliver_read_backlog();
+
+        rig.pass();
+        assert!(rig.app.handler.read_ready(), "a frame is still waiting");
+        assert!(
+            rig.app.handler.write_ready(),
+            "the due role timer did not queue a Topology Query"
+        );
+    }
+
+    #[test]
+    fn a_due_transport_timer_runs_before_a_due_role_timer() {
+        let mut rig = Rig::with_network();
+        rig.register(AL_MAC);
+        let m2_pass = rig.receive_search_then_m1();
+        assert!(has_write(&m2_pass), "no M2 after the M1");
+        rig.transport_event(TransportEvent::WriteBlocked);
+        rig.pass();
+
+        // At the write-stall deadline the role's Topology Query is also due (0019 R6).
+        rig.advance(TransportPolicy::easymesh().write_stall);
+        assert_eq!(rig.app.handler.next_deadline(), Some(rig.now));
+        assert!(rig.app.role_deadline().is_some_and(|due| due <= rig.now));
+
+        let pass = rig.pass();
+        assert!(pass.contains(&IoAction::Transport(TransportIoAction::CloseSession)));
+        // Closing the session unregisters the role before it can queue the Query.
+        assert_eq!(
+            rig.app.handler.counters().dropped_send_disconnected,
+            1,
+            "only the blocked M2 should be dropped at session close"
+        );
+    }
+
+    #[test]
+    fn a_frame_produced_on_the_received_turn_is_written_in_the_same_pass() {
+        let mut rig = Rig::new();
+        rig.register(AL_MAC);
+        assert!(
+            rig.pass()
+                .contains(&IoAction::Transport(TransportIoAction::Read))
+        );
+        rig.receive_search();
+
+        assert!(
+            has_write(&rig.pass()),
+            "the Search must produce a Response Write in the same pass"
+        );
     }
 
     /// A Search from the agent makes the core build a Response; the app hands it to the
@@ -762,9 +855,9 @@ mod tests {
         assert!(rig.app.finished());
     }
 
-    /// The rejection is handled on the registration turn; the closed channel on the application
-    /// turn of the same pass. Without the check in `serve` the second turn would stop the
-    /// transport and `run` would return `Ok` instead of the rejection.
+    /// The pass handles the registration rejection before it reaches the closed channel. The
+    /// finished check preserves the rejection by preventing the application source from stopping
+    /// the transport.
     #[test]
     fn no_turn_is_served_after_the_transport_finished() {
         let mut rig = Rig::new();
@@ -783,8 +876,8 @@ mod tests {
         assert!(!rig.app.stopping);
     }
 
-    /// The AL MAC change is found on the registration turn; the closed channel on the application
-    /// turn of the same pass must not stop the transport.
+    /// The pass finds the AL MAC change during registration. The finished check prevents the
+    /// application source from stopping the transport in response to the closed channel.
     #[test]
     fn no_turn_is_served_after_an_al_mac_change() {
         let mut rig = Rig::new();

@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | **Deferred** (2026-11-25, user: "skip for our initial phase"), rev 2. User decisions L1 to L5; plan review done (rev 2 applies it); not accepted, not implemented |
+| Status | **Deferred** (2026-11-25, user: "skip for our initial phase"), rev 2. User decisions L1 to L5; plan review done (rev 2 applies it); not accepted, not implemented; note: its sentence that `em-event-loop` is unchanged (frozen) no longer applies after [0019](0019-loop-on-tokio.md); the rest is unaffected |
 | Date | 2026-11-25 |
 | Follows | [0016](0016-sans-io-cores.md) D2, D3b, D5, U10, U27, E12, E15; [0012](0012-s1-discovery.md) D9; [0013](0013-s2-onboarding.md) D4, D5 |
 | Amends | None while deferred. If accepted: 0012 D9 (what "registered" means to the role: AL-SAP registered **and** the backhaul link usable); 0016 D3b (the application channel also carries carrier samples) |
