@@ -13,15 +13,15 @@
 //! 4. when the data socket closes or fails, publish a [`LinkState`] without an AL MAC,
 //!    wait, and register again.
 //!
-//! The client runs on the event loop (`em-event-loop`), in three parts:
+//! The client has three parts:
 //!
 //! * [`TransportCore`]: every decision as a synchronous state machine, with no clock and no
 //!   I/O. It is driven with the current time and returns [`TransportAction`]s.
-//! * [`TransportHandler`]: composes the core into a loop application. The role crate owns one,
-//!   gives it its [`TransportSources`] and passes it the [`TransportEvent`]s and the loop turns.
-//!   What the I/O must do comes out as [`TransportIoAction`]s.
+//! * [`TransportHandler`]: accepts [`TransportEvent`]s and emits [`TransportIoAction`]s. The role
+//!   owns the handler and uses its readiness and deadline queries to call its serve methods and
+//!   tick during its pass (0019 R2, R3).
 //! * [`TransportIo`]: the tokio side. It performs the actions on the two sockets and reports
-//!   [`IoEvent`]s. It adds no decisions.
+//!   [`IoEvent`]s. [`run_loop`] drives the application on it. It adds no decisions.
 //!
 //! The role sends [`OutboundSdu`]s: the SDU with the `session` of the [`LinkState`] it was
 //! built under (note 0011 A6). The core writes it only into that session. The role reads the
@@ -60,8 +60,8 @@ use std::time::Duration;
 use em_types::MacAddr;
 
 pub use frame_splitter::Frame;
-pub use handler::{TransportEvent, TransportHandler, TransportIoAction, TransportSources};
-pub use tokio_io::{IoAction, IoEvent, TransportIo};
+pub use handler::{TransportEvent, TransportHandler, TransportIoAction};
+pub use tokio_io::{IoAction, IoEvent, LoopApp, TransportIo, run_loop};
 pub use transport_core::{
     RegistrationStep, TransportAction, TransportCore, TransportOutcome, TransportPolicy,
 };

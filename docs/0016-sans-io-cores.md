@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | **Accepted** (2026-11-23, user), rev 5, errata E1 to E15. User decisions U1 to U38; verification workflow in [0017](0017-verification-workflow.md), amended by its A2 and A3 (proofs only for `LoopCore`, frozen; the `Reassembler` is tested, not proved; Codex review plus the user, a second reviewer only for security code; this replaces D8's "plan review and the full review set"); open: C7 (deferred), C11 (later) |
+| Status | **Accepted** (2026-11-23, user), rev 5, errata E1 to E15. User decisions U1 to U38; verification workflow in [0017](0017-verification-workflow.md), amended by its A2 and A3 (proofs only for `LoopCore`, frozen; the `Reassembler` is tested, not proved; Codex review plus the user, a second reviewer only for security code; this replaces D8's "plan review and the full review set"); open: C7 (deferred), C11 (later); **amended by [0019](0019-loop-on-tokio.md)** (2026-12-03): `em-event-loop`, `LoopCore` and the runtime-free driver removed; the loop is tokio code in `em-transport` (`run_loop`) |
 | Date | 2026-11-23 |
 | Follows | [0004](0004-runtime-and-ownership.md) R1 to R4, R6; [0002](0002-cmd-core-orch.md) D1, D7, D10; [0011](0011-em-transport-s0.md) D2, D3, A5 to A8; [0012](0012-s1-discovery.md) D1, D9, D11; [0013](0013-s2-onboarding.md) D9; [0014](0014-init-config-and-al-mac.md) D16; [0010](0010-vertical-slices-and-transport.md) D6, D7 |
 | Amends | 0004 R3, R4, R6 (D2); 0002 D1 (role-actor wording, `reserve()` forwarding, database I/O, bridges), D7 (reply ownership), D10 item 6 (database I/O through `Offload`, same "no other role input" rule, U7); 0011 D2, D3 step 6 (U2 refusal), A5 (U1), A6 (D4), A7 (U4, counting kept); 0012 D9 (session stamps, pending frames, transport ended, stopping with the 1 s bound kept, U8); 0014 D16 (admin tasks become loop sources, replies by id, the save uses `Offload`) |
@@ -442,6 +442,8 @@ no `sorry`, only Lean's standard axioms. These errata change the text above wher
   9. **No new difference.** Production values, log lines and on-wire frames are unchanged, so the intentional-differences table has no new row.
 
 ## Revision history
+
+- amended by 0019 (2026-12-03): D2 (the `em-event-loop` crate, `LoopCore`, the `Io`/`App` driver), D3 (the pass is written in each application), D7 (P6 and the `LoopCore` model test retired), D8 step 3, AC1, AC3, U13 to U16, U28 and E11 items 5 and 7 are superseded as 0019 states. The text above is not edited.
 
 - errata E15 (2026-11-25): D8 step 6 (the clock and randomness of the role cores as inputs, sorted maps, the workspace clippy bans, the seeded replay tests; U25 closed, the U7 replay test deferred to `Offload`). Recorded as an erratum, not by editing the text above.
 

@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! A test role for the transport on the event loop (0016 D2, D3b): the loop `App` that owns a
-//! `TransportHandler`, and `start_loop`, which runs `em_event_loop::run` in a tokio task.
+//! A test role that owns a `TransportHandler` and implements `LoopApp` (note 0019 R2, R4).
+//! `start_loop` drives it with `run_loop` and `TransportIo` in a tokio task.
 //!
 //! The role has four ends (`sdus`, `received`, `link`, `counters`) and a `task` that ends with
 //! the loop's result. They are the ends of the deleted actor's `Transport` (`actor.rs` and
 //! `lib.rs` at `b6995f2`). Dropping `sdus` is the stop signal.
-//! The loop's sources, in the order of 0016 D3b: the data-socket read (64 frames), the
-//! registration verdict, the stop signal, the application channel, the received queue to the
-//! role, the data-socket write.
+//! Each pass follows 0016 D3b order. It serves the data-socket read up to 64 times, then the
+//! registration verdict, stop signal, application channel, received queue to the role, and
+//! data-socket write at most once each. It then runs the transport timer if due.
 
 #![allow(
     clippy::disallowed_methods,
@@ -18,10 +18,9 @@
 use std::future::Future;
 use std::time::{Duration, Instant};
 
-use em_event_loop::{App, HandlerId, LoopCore, SourceId, Turn, run};
 use em_transport::{
-    IoAction, IoEvent, LinkState, OutboundSdu, Role, Sdu, TransportConfig, TransportCounters,
-    TransportError, TransportHandler, TransportIo, TransportPolicy, TransportSources,
+    IoAction, IoEvent, LinkState, LoopApp, OutboundSdu, Role, Sdu, TransportConfig,
+    TransportCounters, TransportError, TransportHandler, TransportIo, TransportPolicy, run_loop,
 };
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, watch};
@@ -29,16 +28,8 @@ use tokio::task::JoinHandle;
 
 use crate::support::{FakeService, bounded};
 
-const READ: SourceId = SourceId(0);
-const REGISTRATION: SourceId = SourceId(1);
-const STOP: SourceId = SourceId(2);
-const APP: SourceId = SourceId(3);
-const RECEIVED: SourceId = SourceId(4);
-const WRITE: SourceId = SourceId(5);
-const TIMER: HandlerId = HandlerId(0);
-
-/// Source budgets, in the order of the ids above.
-const BUDGETS: [usize; 6] = [64, 1, 1, 1, 1, 1];
+/// Read budget per pass (0016 D3b).
+const READ_BUDGET: usize = 64;
 
 /// Room in the channel from the test to the role.
 const APP_CHANNEL_CAPACITY: usize = 64;
@@ -101,9 +92,9 @@ pub struct LoopClient {
     /// SDUs received from the service. Read through `next_received` and `drain_received`, which
     /// wake the loop after a read; a test that reads this end by itself must do the same.
     pub received: mpsc::Receiver<Sdu>,
-    /// The latest link state, published after every turn.
+    /// The latest link state, published after each event and after each source or timer is served.
     pub link: watch::Receiver<LinkState>,
-    /// The latest counters, published after every turn.
+    /// The latest counters, published after each event and after each source or timer is served.
     pub counters: watch::Receiver<TransportCounters>,
     /// The loop's task: ends with the loop's result.
     pub task: JoinHandle<Result<(), TransportError>>,
@@ -136,22 +127,24 @@ struct TestApp {
     handler: TransportHandler,
     /// The input the `Io` received from the application channel, until the application source runs.
     arrived: Option<AppInput>,
+    stop_ready: bool,
+    application_ready: bool,
     received: mpsc::Sender<Sdu>,
     link: watch::Sender<LinkState>,
     counters: watch::Sender<TransportCounters>,
 }
 
 impl TestApp {
-    /// Refreshes what depends on the handler after an event or a turn: the received source, and
-    /// the published link and counters.
-    ///
     /// The received source is ready only while the channel to the test has room. Nothing wakes
     /// the loop when the test makes room, so the test sends `AppInput::Wake` after it reads
     /// (`LoopClient::next_received` does).
-    fn refresh(&self, core: &mut LoopCore<Instant>) {
+    fn received_ready(&self) -> bool {
         let can_forward = !self.received.is_closed() && 0 < self.received.capacity();
-        core.set_ready(RECEIVED, self.handler.received_ready() && can_forward);
+        self.handler.received_ready() && can_forward
+    }
 
+    /// Publishes link and counters after an event or after serving a source or timer in the pass.
+    fn refresh(&self) {
         let link = self.handler.link();
         self.link.send_if_modified(|published| {
             let changed = *published != link;
@@ -167,51 +160,74 @@ impl TestApp {
     }
 }
 
-impl App<Instant> for TestApp {
-    type Event = IoEvent<AppInput>;
-    type Action = IoAction;
-
-    fn on_event(&mut self, event: Self::Event, core: &mut LoopCore<Instant>) {
+impl LoopApp<AppInput> for TestApp {
+    fn on_event(&mut self, event: IoEvent<AppInput>) {
         match event {
-            IoEvent::Transport(event) => self.handler.on_event(event, core),
+            IoEvent::Transport(event) => self.handler.on_event(event),
             IoEvent::App(outbound) => {
                 self.arrived = Some(outbound);
-                core.set_ready(APP, true);
+                self.application_ready = true;
             }
-            IoEvent::AppClosed => core.set_ready(STOP, true),
+            IoEvent::AppClosed => self.stop_ready = true,
         }
-        self.refresh(core);
+        self.refresh();
     }
 
-    fn serve(
-        &mut self,
-        turn: Turn,
-        now: Instant,
-        core: &mut LoopCore<Instant>,
-        actions: &mut Vec<IoAction>,
-    ) {
-        if !self.handler.serve(turn, now, core, actions) {
-            match turn {
-                Turn::Serve(STOP) => self.handler.stop(now, core, actions),
-                Turn::Serve(APP) => {
-                    if let Some(AppInput::Send(outbound)) = self.arrived.take() {
-                        self.handler.send(now, outbound, core);
-                    }
-                    // The next receive is armed only now, so the application channel feeds the
-                    // loop one SDU per turn.
-                    actions.push(IoAction::RecvApp);
-                }
-                Turn::Serve(RECEIVED) => {
-                    if let Ok(permit) = self.received.try_reserve() {
-                        if let Some(sdu) = self.handler.take_received() {
-                            permit.send(sdu);
-                        }
-                    }
-                }
-                Turn::Serve(_) | Turn::Deadline(_) | Turn::PassDone => {}
+    fn pass(&mut self, now: Instant, actions: &mut Vec<IoAction>) {
+        for _ in 0..READ_BUDGET {
+            if !self.handler.read_ready() {
+                break;
             }
+            self.handler.serve_read(now, actions);
+            self.refresh();
         }
-        self.refresh(core);
+        if self.handler.registration_ready() {
+            self.handler.serve_registration(now, actions);
+            self.refresh();
+        }
+        if self.stop_ready {
+            self.stop_ready = false;
+            self.handler.stop(now, actions);
+            self.refresh();
+        }
+        if self.application_ready {
+            self.application_ready = false;
+            if let Some(AppInput::Send(outbound)) = self.arrived.take() {
+                self.handler.send(now, outbound);
+            }
+            // Rearm here so the application channel feeds the loop one input per pass.
+            actions.push(IoAction::RecvApp);
+            self.refresh();
+        }
+        if self.received_ready() {
+            if let Ok(permit) = self.received.try_reserve() {
+                if let Some(sdu) = self.handler.take_received() {
+                    permit.send(sdu);
+                }
+            }
+            self.refresh();
+        }
+        if self.handler.write_ready() {
+            self.handler.serve_write(now, actions);
+            self.refresh();
+        }
+        if self.handler.next_deadline().is_some_and(|due| due <= now) {
+            self.handler.tick(now, actions);
+            self.refresh();
+        }
+    }
+
+    fn has_ready_source(&self) -> bool {
+        self.handler.read_ready()
+            || self.handler.registration_ready()
+            || self.stop_ready
+            || self.application_ready
+            || self.received_ready()
+            || self.handler.write_ready()
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.handler.next_deadline()
     }
 
     fn finished(&self) -> bool {
@@ -277,27 +293,20 @@ fn build_loop(
     let (counters_sender, counters) = watch::channel(TransportCounters::default());
 
     let mut io = TransportIo::new(config, app_events);
-    let mut core = LoopCore::new(&BUDGETS, 1);
-    let sources = TransportSources {
-        read: READ,
-        registration: REGISTRATION,
-        write: WRITE,
-        timer: TIMER,
-    };
     let now = tokio::time::Instant::now().into_std();
-    let handler = TransportHandler::new(policy, now, sources, &mut core);
+    let handler = TransportHandler::new(policy, now);
     let mut app = TestApp {
         handler,
         arrived: None,
+        stop_ready: false,
+        // The application source arms the first receive in the first pass.
+        application_ready: true,
         received: received_sender,
         link: link_sender,
         counters: counters_sender,
     };
-    // The first turn of the application source arms the first receive.
-    core.set_ready(APP, true);
-
     let future = async move {
-        run(&mut core, &mut io, &mut app).await;
+        run_loop(&mut io, &mut app).await;
         let outcome = app
             .handler
             .outcome()

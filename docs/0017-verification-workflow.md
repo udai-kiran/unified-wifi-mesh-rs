@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | **Accepted** (2026-11-23, user), rev 2, after the trial on the spike's `LoopCore`. User decisions V1 to V10. Amended by A1, A2 and A3 (2026-11-24). **Since A3, proofs only for `LoopCore` (frozen); spec and tests for the rest** |
+| Status | **Accepted** (2026-11-23, user), rev 2, after the trial on the spike's `LoopCore`. User decisions V1 to V10. Amended by A1, A2 and A3 (2026-11-24). **Since A3, proofs only for `LoopCore` (frozen); spec and tests for the rest**; **amended by [0019](0019-loop-on-tokio.md)** R6 (2026-12-03): `LoopCore` and `crates/em-event-loop/verify/` deleted, so no proven core remains |
 | Date | 2026-11-23 |
 | Follows | [0016](0016-sans-io-cores.md) D7, D8, errata E1 to E9; the Aeneas spike (tracking folder `aeneas-spike/report.md`) |
 | Amends | 0016 D7 (how verification is done and reviewed), D8 step 3 (starts with an approved English spec) |
@@ -198,6 +198,7 @@ proven core is `LoopCore`, frozen (A2 (c)). No Aeneas style is required in `em-t
 
 ## Revision history
 
+- amended by [0019](0019-loop-on-tokio.md) R6 (2026-12-03): `LoopCore` and `crates/em-event-loop/verify/` deleted, so no proven core remains. A2 (a)'s list is now empty and A2 (c) no longer applies.
 - A3 (2026-11-24): `Reassembler` proofs deferred, tests only (V10); see the amendment above.
 - A2 (2026-11-24): proofs only for `LoopCore` (frozen) and the `Reassembler`; spec and tests for every other core;
   lighter review set (V9); see the amendment above.

@@ -6,14 +6,15 @@
 //! alsap_probe --role agent|controller --control <path> --data <path> --fifo <path>
 //! ```
 //!
-//! Runs the transport on the event loop (note 0016 U20): a `LoopCore` with the D3b source
-//! order (data-socket read 64, registration 1, FIFO commands 1, received SDUs 1, data-socket
-//! write 1, one timer handler), a `TransportHandler`, a `TransportIo` whose application
-//! channel carries the FIFO lines, and a small `App` that prints the events.
+//! `run_loop` drives a `LoopApp` that owns a `TransportHandler` and prints events (note
+//! 0019 R2, R4). `TransportIo` carries FIFO lines on its application channel. Each pass
+//! follows 0016 D3b order and budgets (data-socket read 64, registration 1, FIFO commands 1,
+//! received SDUs 1, data-socket write 1), then runs the transport timer if due.
 //!
 //! Registers, then stays connected. Every event is one line on stdout, flushed. The
 //! `REGISTERED` and `DISCONNECTED` lines come from the transport's link state, a latest
-//! value (note 0011 A5), checked after every event and every turn: leaving a registered
+//! value (note 0011 A5), checked after every event and after each source or timer is served
+//! in the pass. Leaving a registered
 //! state, to no AL MAC or to a new session, prints `DISCONNECTED`; reaching a new session
 //! with an AL MAC prints `REGISTERED`.
 //! Commands use the current link state, not the printed one, so each SDU carries the
@@ -46,28 +47,20 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Instant;
 
-use em_event_loop::{App, HandlerId, LoopCore, SourceId, Turn, run};
 use em_msg::bodies::{
     AlMacAddress, AutoconfigFreqBand, FrequencyBand, Role as SearchedRoleCode, RoleValue,
     SearchedRole,
 };
 use em_msg::{AL_SAP_BUDGET, BuildError, CmduHeader, MsgBuilder, default_relay};
 use em_transport::{
-    IoAction, IoEvent, LinkState, OutboundSdu, Role, Sdu, TransportConfig, TransportHandler,
-    TransportIo, TransportPolicy, TransportSources,
+    IoAction, IoEvent, LinkState, LoopApp, OutboundSdu, Role, Sdu, TransportConfig,
+    TransportHandler, TransportIo, TransportPolicy, run_loop,
 };
 use em_types::{FreqBand, MacAddr, MsgType};
 use tokio::sync::mpsc;
 
-const READ: SourceId = SourceId(0);
-const REGISTRATION: SourceId = SourceId(1);
-const FIFO: SourceId = SourceId(2);
-const RECEIVED: SourceId = SourceId(3);
-const WRITE: SourceId = SourceId(4);
-const TIMER: HandlerId = HandlerId(0);
-
-/// Source budgets, in the order of the ids above (0016 D3b).
-const BUDGETS: [usize; 5] = [64, 1, 1, 1, 1];
+/// Read budget per pass (0016 D3b).
+const READ_BUDGET: usize = 64;
 
 /// Command lines the FIFO reader may hold before it waits for the loop.
 const FIFO_QUEUE_LEN: usize = 16;
@@ -277,6 +270,7 @@ struct ProbeApp {
     handler: TransportHandler,
     /// The FIFO line the `Io` delivered, until the FIFO source runs.
     arrived: Option<String>,
+    fifo_ready: bool,
     /// The FIFO reader stopped and the channel is closed.
     fifo_closed: bool,
     shown_link: LinkState,
@@ -284,11 +278,9 @@ struct ProbeApp {
 }
 
 impl ProbeApp {
-    /// Prints a link change since the last call and refreshes the received source. After the
-    /// FIFO reader stopped nothing is printed: the transport is only winding down, and the
-    /// probe before the loop exited at once, without a line for that.
-    fn refresh(&mut self, core: &mut LoopCore<Instant>) {
-        core.set_ready(RECEIVED, self.handler.received_ready());
+    /// Prints a link change since the last call while the FIFO reader is running. Once the
+    /// reader stops, the probe winds down quietly, matching the probe before the loop.
+    fn refresh(&mut self) {
         let current = self.handler.link();
         if !self.fifo_closed {
             print_link_change(self.shown_link, current);
@@ -296,7 +288,7 @@ impl ProbeApp {
         self.shown_link = current;
     }
 
-    fn run_command(&mut self, line: &str, now: Instant, core: &mut LoopCore<Instant>) {
+    fn run_command(&mut self, line: &str, now: Instant) {
         if line.trim().is_empty() {
             return;
         }
@@ -332,7 +324,7 @@ impl ProbeApp {
                 cmdu,
             },
         };
-        self.handler.send(now, outbound, core);
+        self.handler.send(now, outbound);
         emit(&format!(
             "SENT {remote} type=0x{:04x} mid={msg_id}",
             msg_type.0
@@ -340,56 +332,75 @@ impl ProbeApp {
     }
 }
 
-impl App<Instant> for ProbeApp {
-    type Event = IoEvent<String>;
-    type Action = IoAction;
-
-    fn on_event(&mut self, event: Self::Event, core: &mut LoopCore<Instant>) {
+impl LoopApp<String> for ProbeApp {
+    fn on_event(&mut self, event: IoEvent<String>) {
         match event {
-            IoEvent::Transport(event) => self.handler.on_event(event, core),
+            IoEvent::Transport(event) => self.handler.on_event(event),
             IoEvent::App(line) => {
                 self.arrived = Some(line);
-                core.set_ready(FIFO, true);
+                self.fifo_ready = true;
             }
             IoEvent::AppClosed => {
                 self.fifo_closed = true;
-                core.set_ready(FIFO, true);
+                self.fifo_ready = true;
             }
         }
-        self.refresh(core);
+        self.refresh();
     }
 
-    fn serve(
-        &mut self,
-        turn: Turn,
-        now: Instant,
-        core: &mut LoopCore<Instant>,
-        actions: &mut Vec<IoAction>,
-    ) {
-        if !self.handler.serve(turn, now, core, actions) {
-            match turn {
-                Turn::Serve(FIFO) if self.fifo_closed => {
-                    self.handler.stop(now, core, actions);
-                }
-                Turn::Serve(FIFO) => {
-                    if let Some(line) = self.arrived.take() {
-                        self.run_command(&line, now, core);
-                    }
-                    // The next receive is armed only now, so the FIFO feeds the loop one
-                    // line per turn.
-                    actions.push(IoAction::RecvApp);
-                }
-                Turn::Serve(RECEIVED) => {
-                    if let Some(sdu) = self.handler.take_received() {
-                        if !self.fifo_closed {
-                            print_received(&sdu);
-                        }
-                    }
-                }
-                Turn::Serve(_) | Turn::Deadline(_) | Turn::PassDone => {}
+    fn pass(&mut self, now: Instant, actions: &mut Vec<IoAction>) {
+        for _ in 0..READ_BUDGET {
+            if !self.handler.read_ready() {
+                break;
             }
+            self.handler.serve_read(now, actions);
+            self.refresh();
         }
-        self.refresh(core);
+        if self.handler.registration_ready() {
+            self.handler.serve_registration(now, actions);
+            self.refresh();
+        }
+        if self.fifo_ready {
+            self.fifo_ready = false;
+            if self.fifo_closed {
+                self.handler.stop(now, actions);
+            } else {
+                if let Some(line) = self.arrived.take() {
+                    self.run_command(&line, now);
+                }
+                // Rearm here so the FIFO feeds the loop one line per pass.
+                actions.push(IoAction::RecvApp);
+            }
+            self.refresh();
+        }
+        if self.handler.received_ready() {
+            if let Some(sdu) = self.handler.take_received() {
+                if !self.fifo_closed {
+                    print_received(&sdu);
+                }
+            }
+            self.refresh();
+        }
+        if self.handler.write_ready() {
+            self.handler.serve_write(now, actions);
+            self.refresh();
+        }
+        if self.handler.next_deadline().is_some_and(|due| due <= now) {
+            self.handler.tick(now, actions);
+            self.refresh();
+        }
+    }
+
+    fn has_ready_source(&self) -> bool {
+        self.handler.read_ready()
+            || self.handler.registration_ready()
+            || self.fifo_ready
+            || self.handler.received_ready()
+            || self.handler.write_ready()
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.handler.next_deadline()
     }
 
     fn finished(&self) -> bool {
@@ -422,26 +433,18 @@ async fn main() -> ExitCode {
     policy.reconnect_delay = config.reconnect_delay;
 
     let mut io = TransportIo::new(&config, lines);
-    let mut core = LoopCore::new(&BUDGETS, 1);
-    let sources = TransportSources {
-        read: READ,
-        registration: REGISTRATION,
-        write: WRITE,
-        timer: TIMER,
-    };
     let now = tokio::time::Instant::now().into_std();
-    let handler = TransportHandler::new(policy, now, sources, &mut core);
+    let handler = TransportHandler::new(policy, now);
     let mut app = ProbeApp {
         handler,
         arrived: None,
+        // The FIFO source arms the first receive in the first pass.
+        fifo_ready: true,
         fifo_closed: false,
         shown_link: LinkState::default(),
         next_msg_id: 1,
     };
-    // The first turn of the FIFO source arms the first receive.
-    core.set_ready(FIFO, true);
-
-    run(&mut core, &mut io, &mut app).await;
+    run_loop(&mut io, &mut app).await;
 
     if app.fifo_closed {
         eprintln!("alsap_probe: the FIFO reader stopped");

@@ -192,14 +192,16 @@ cargo run -p em-ctrl --release -- \
 
 ### The loop (`src/actor.rs`)
 
-One `em-event-loop` loop per process (0016 D2, D3b) drives two handlers: the transport
-(`TransportHandler`, `em-transport`) and `CtrlCore`. The sources, in order: the data socket
-read (up to 64 frames per pass), the registration, the application channel (it carries
-nothing and is closed at the stop), a received SDU for the role (one per pass), and the data
-socket write. The timers are the transport's and the role's `next_deadline()`.
+One tokio loop per process drives the controller through `em_transport::run_loop`
+([0019 R2, R4, R5](../../docs/0019-loop-on-tokio.md)). Each pass checks readiness before
+servicing the data socket read (up to 64 frames), registration, the application channel
+(which closes at stop), a received SDU for the role, and the data socket write, in that
+order (0016 D3b). Each source after read can be serviced once per pass. The pass then runs
+each due timer once, transport first and role second. `run_loop` performs the pass's
+actions, delivers events, and yields if work is ready or waits for an event or deadline.
 
-- **Link changes.** After every turn the loop compares the transport's link with the one the
-  role was last told, and tells the role the difference in order. A new session of a registered
+- **Link changes.** After each service in the pass, the app compares the transport's link
+  with the one the role was last told, and tells the role the difference in order. A new session of a registered
   link gives `unregistered()` and then `registered()`, also when the loop never saw the link
   lost in between.
 - **Frames.** A role frame goes straight into the transport's outbound buffer for the current
@@ -236,10 +238,11 @@ missing and an invalid reset file (exit 1).
 
 The unit tests in `src/actor.rs` check the link-change function on its own (including a loss
 the loop never saw), a role frame reaching the transport, the reconnect order, a protocol
-deadline that waits for the reconnect (no frame during the outage), a changed AL MAC, no turn
-after the transport has finished or the AL MAC changed, the role not running its pending
-deadlines after the stop, and a stop with a frame in flight (within 1 s), on a real `LoopCore` with a
-clock the test moves.
+deadline that waits for the reconnect (no frame during the outage), a changed AL MAC, the pass
+ending when the transport finishes or the AL MAC changes, the role's pending deadlines after
+a stop, and a stop with a frame in flight (within 1 s). The tests drive the pass with a clock
+they move. They also check the 64-frame read budget, a role deadline due during a read
+backlog, and a received Search producing a Response write in the same pass (0019 R6).
 
 The core tests (`src/s2_tests.rs`, virtual time, `em-db`'s `load_reset_str` for the rows)
 cover M1 routing (new node, reset, no peer model, a radio in `wsc_m2_sent`), an M2 that the

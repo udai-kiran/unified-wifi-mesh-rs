@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `TransportIo`: the tokio `Io` of the event loop for the transport (0016 D2, U19; step 4b-3).
+//! The tokio side of the transport loop (0016 D2, U19, step 4b-3 and 0019 R4).
 //!
 //! It does what the deleted actor did at the sockets (`actor.rs` at `b6995f2`) and nothing more: connect, register, read
 //! when told to, write when told to, receive from the application channel when told to. Every
@@ -25,6 +25,7 @@
 //! * **Errors.** The `Io` keeps the `io::Error` of a failed registration step, so
 //!   [`TransportIo::into_result`] builds [`TransportError::Io`] with the original message and
 //!   `source()`.
+//! * **The loop.** [`run_loop`] drives a [`LoopApp`] on [`TransportIo`] (0019 R4, U1).
 
 use std::future::{Future, pending};
 use std::io;
@@ -343,21 +344,18 @@ impl<E> TransportIo<E> {
             }
         }
     }
-}
 
-impl<E: Send> em_event_loop::Io<Instant> for TransportIo<E> {
-    type Event = IoEvent<E>;
-    type Action = IoAction;
-
+    /// Returns the current time on the tokio clock.
     #[allow(
         clippy::disallowed_methods,
         reason = "TransportIo is the loop's I/O; its clock is the loop's clock (0016 U27)"
     )]
-    fn now(&mut self) -> Instant {
+    pub fn now(&mut self) -> Instant {
         tokio::time::Instant::now().into_std()
     }
 
-    async fn yield_now(&mut self) {
+    /// Lets other work on the same thread run, then polls for events without waiting for them.
+    pub async fn yield_now(&mut self) {
         // The driver calls this instead of `wait` while a source stays ready, so the registration
         // attempt and the blocked write must advance here too, or a busy application channel
         // would starve them. The branches are the ones of `wait`; none of them is waited for.
@@ -365,7 +363,11 @@ impl<E: Send> em_event_loop::Io<Instant> for TransportIo<E> {
         self.poll_branches(std::future::ready(())).await;
     }
 
-    async fn wait(&mut self, deadline: Option<Instant>) {
+    /// Suspends until an event is available or the deadline has passed.
+    /// A deadline that is already due is not lost: after one tokio yield its timer completes on
+    /// tokio's next timer tick (tokio rounds deadlines up to the millisecond).
+    /// `None` means no deadline.
+    pub async fn wait(&mut self, deadline: Option<Instant>) {
         // The driver awaits only here, and only when no source is ready. A wait whose branch is
         // already ready returns without letting the runtime run, so a busy app channel could keep
         // the thread: other tasks and the I/O driver would not run, and `try_read` would see no
@@ -374,13 +376,15 @@ impl<E: Send> em_event_loop::Io<Instant> for TransportIo<E> {
         self.poll_branches(deadline_reached(deadline)).await;
     }
 
-    fn poll_events(&mut self, events: &mut Vec<IoEvent<E>>) {
+    /// Appends the events available now without waiting.
+    pub fn poll_events(&mut self, events: &mut Vec<IoEvent<E>>) {
         events.append(&mut self.pending);
         self.read(events);
         self.receive_app(events);
     }
 
-    fn perform(&mut self, action: IoAction) {
+    /// Starts one external action without waiting. Its result comes back as an event.
+    pub fn perform(&mut self, action: IoAction) {
         match action {
             IoAction::Transport(TransportIoAction::Connect) => self.start_attempt(),
             IoAction::Transport(TransportIoAction::CloseSession) => self.close_session(),
@@ -392,6 +396,73 @@ impl<E: Send> em_event_loop::Io<Instant> for TransportIo<E> {
             IoAction::Transport(TransportIoAction::Write(bytes)) => self.write(&bytes),
             IoAction::RecvApp => self.app_armed = !self.app_closed,
         }
+    }
+}
+
+/// The application that [`run_loop`] drives (note 0019 R4): the role (or the probe, or a test role)
+/// that owns a [`TransportHandler`](crate::TransportHandler) and runs one pass of its sources.
+pub trait LoopApp<E> {
+    /// Takes one event that the `Io` found.
+    fn on_event(&mut self, event: IoEvent<E>);
+    /// Serves one pass at `now` (0016 D3b order and budgets, note 0019 R2). Actions between the
+    /// application's own parts are routed inside the call; actions for the `Io` go to `actions`.
+    fn pass(&mut self, now: Instant, actions: &mut Vec<IoAction>);
+    /// True if a source would be served by a pass now.
+    fn has_ready_source(&self) -> bool;
+    /// The earliest deadline of the application's timers, if any.
+    fn next_deadline(&self) -> Option<Instant>;
+    /// Whether the loop should stop. Checked only between passes.
+    fn finished(&self) -> bool;
+}
+
+/// Runs `app` on `io` until `app.finished()` (note 0019 R4, the rules of the deleted
+/// `run` in `em-event-loop` at `3d7eb2d`, 0016 D2 driver rule and E11 items 5 and 7).
+///
+/// Per round: one pass at `io.now()`, then every external action of the pass goes to
+/// [`TransportIo::perform`] in the order the application produced it (0016 E3, AC3), then the events
+/// that arrived are delivered. This is the driver rule (0016 D2): between two passes every
+/// action is performed and readiness refreshed, without waiting. Only then does the driver
+/// wait, and only if no source is ready; it waits until the next deadline of `app`.
+///
+/// When a source is still ready the driver does not wait; it calls [`TransportIo::yield_now`], delivers the
+/// events that arrived during the yield (as after a wait) and runs the next pass, so other work on
+/// the thread is not starved and the next pass sees those events.
+///
+/// `finished()` is checked after the first delivery and after each pass's actions are
+/// performed and its events delivered, never inside a pass. So a pass that makes the
+/// application finish still has all its actions performed, and no wait follows it.
+pub async fn run_loop<E: Send, A: LoopApp<E>>(io: &mut TransportIo<E>, app: &mut A) {
+    let mut events = Vec::new();
+    let mut actions = Vec::new();
+    deliver_events(io, app, &mut events);
+    while !app.finished() {
+        let now = io.now();
+        app.pass(now, &mut actions);
+        for action in actions.drain(..) {
+            io.perform(action);
+        }
+        deliver_events(io, app, &mut events);
+        if app.finished() {
+            break;
+        }
+        if app.has_ready_source() {
+            io.yield_now().await;
+        } else {
+            io.wait(app.next_deadline()).await;
+        }
+        deliver_events(io, app, &mut events);
+    }
+}
+
+/// Polls the events available now and hands each to the application, in arrival order.
+fn deliver_events<E, A: LoopApp<E>>(
+    io: &mut TransportIo<E>,
+    app: &mut A,
+    events: &mut Vec<IoEvent<E>>,
+) {
+    io.poll_events(events);
+    for event in events.drain(..) {
+        app.on_event(event);
     }
 }
 
@@ -470,5 +541,113 @@ async fn deadline_reached(deadline: Option<Instant>) {
     match deadline {
         Some(deadline) => sleep_until(tokio::time::Instant::from_std(deadline)).await,
         None => pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{IoAction, IoEvent, LoopApp, TransportIo, run_loop};
+    use crate::{Role, TransportConfig};
+    use std::path::PathBuf;
+    use std::time::Instant;
+    use tokio::sync::mpsc;
+
+    struct FinishedApp {
+        passes: usize,
+    }
+
+    impl LoopApp<()> for FinishedApp {
+        fn on_event(&mut self, _: IoEvent<()>) {}
+
+        fn pass(&mut self, _: Instant, _: &mut Vec<IoAction>) {
+            self.passes += 1;
+        }
+
+        fn has_ready_source(&self) -> bool {
+            false
+        }
+
+        fn next_deadline(&self) -> Option<Instant> {
+            None
+        }
+
+        fn finished(&self) -> bool {
+            true
+        }
+    }
+
+    fn test_io<E>(receiver: mpsc::Receiver<E>) -> TransportIo<E> {
+        let config = TransportConfig::new(
+            PathBuf::from("/nonexistent/c"),
+            PathBuf::from("/nonexistent/d"),
+            Role::Agent,
+        );
+        TransportIo::new(&config, receiver)
+    }
+
+    #[test]
+    fn run_loop_future_is_send() {
+        fn assert_send<F: Send>(_: &F) {}
+
+        let (_sender, receiver) = mpsc::channel(1);
+        let mut io = test_io(receiver);
+        let mut app = FinishedApp { passes: 0 };
+        assert_send(&run_loop(&mut io, &mut app));
+    }
+
+    #[tokio::test]
+    async fn run_loop_returns_at_once_when_finished_before_the_first_pass() {
+        let (_sender, receiver) = mpsc::channel(1);
+        let mut io = test_io(receiver);
+        let mut app = FinishedApp { passes: 0 };
+        run_loop(&mut io, &mut app).await;
+        assert_eq!(app.passes, 0);
+    }
+
+    // Covers `finishing_stops_after_the_last_pass_actions_are_performed` in
+    // `crates/em-event-loop/src/driver_tests.rs` at `3d7eb2d`.
+    #[tokio::test]
+    async fn run_loop_performs_the_last_pass_actions_and_delivers_their_events() {
+        #[derive(Default)]
+        struct FinishingApp {
+            passes: usize,
+            finished: bool,
+            received: Vec<u8>,
+        }
+
+        impl LoopApp<u8> for FinishingApp {
+            fn on_event(&mut self, event: IoEvent<u8>) {
+                if let IoEvent::App(value) = event {
+                    self.received.push(value);
+                }
+            }
+
+            fn pass(&mut self, _: Instant, actions: &mut Vec<IoAction>) {
+                self.passes += 1;
+                actions.push(IoAction::RecvApp);
+                self.finished = true;
+            }
+
+            fn has_ready_source(&self) -> bool {
+                false
+            }
+
+            fn next_deadline(&self) -> Option<Instant> {
+                None
+            }
+
+            fn finished(&self) -> bool {
+                self.finished
+            }
+        }
+
+        let (sender, receiver) = mpsc::channel(1);
+        sender.try_send(7u8).unwrap();
+        let mut io = test_io(receiver);
+        let mut app = FinishingApp::default();
+
+        run_loop(&mut io, &mut app).await;
+        assert_eq!(app.passes, 1);
+        assert_eq!(app.received, [7]);
     }
 }

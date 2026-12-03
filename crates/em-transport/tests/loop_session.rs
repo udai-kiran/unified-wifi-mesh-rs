@@ -1918,7 +1918,7 @@ async fn continuously_ready_sender_does_not_starve_reads() {
 }
 
 /// The same with the loop in a task of the test's current-thread runtime. While a source stays
-/// ready the driver does not wait; it calls `Io::yield_now`, and `TransportIo` yields to tokio
+/// ready the driver does not wait; it calls `TransportIo::yield_now`, and `TransportIo` yields to tokio
 /// there. Without that yield a sender that is always ready kept the thread: the I/O driver was not
 /// turned, `try_read` saw no readiness, and the service's frames waited (2 of 3 runs failed after
 /// 15 s and 21 s; the passing run took 41 s).
@@ -1928,7 +1928,7 @@ async fn continuously_ready_sender_does_not_starve_reads_on_a_current_thread_run
 }
 
 /// The registration attempt is a future the loop polls. While the application channel is busy
-/// from before the first connect the driver calls `Io::yield_now` and never `wait`, so
+/// from before the first connect the driver calls `TransportIo::yield_now` and never `wait`, so
 /// `yield_now` has to advance the attempt too. Real time.
 #[tokio::test]
 async fn registration_completes_while_the_application_channel_is_always_busy() {
@@ -1968,7 +1968,7 @@ async fn registration_completes_while_the_application_channel_is_always_busy() {
 }
 
 /// A write that got `WouldBlock` waits for the socket to become writable. That wait is a branch
-/// of `Io::yield_now` as well, or a busy application channel keeps the queued SDUs waiting until
+/// of `TransportIo::yield_now` as well, or a busy application channel keeps the queued SDUs waiting until
 /// the 5 s write stall ends the session. Real time.
 #[tokio::test]
 async fn blocked_write_resumes_while_the_application_channel_is_always_busy() {
