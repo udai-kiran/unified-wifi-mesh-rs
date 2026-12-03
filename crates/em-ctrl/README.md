@@ -11,7 +11,7 @@ Base: `rdkcentral/unified-wifi-mesh` @ `ba4180b`.
 
 ## Status
 
-S1 library part (synchronous core, tested without sockets) and the tokio event loop with `main` and the command line implemented. The controller runs on the loop since D8 step 5 (note 0016). The Docker exit checks are in `docker/run-s1.sh` (0012 D8). The S2 core flow (note [0013](../../docs/0013-s2-onboarding.md) D2, D3, D7) is implemented and tested without sockets; its Docker checks are in `docker/run-s2.sh` (0013 D10). See [STATUS.md](../../STATUS.md).
+S1 library part (synchronous core, tested without sockets) and the tokio event loop with `main` and the command line implemented. The controller runs on the loop since D8 step 5 (note 0016). The Docker exit checks are in `docker/run-s1.sh` (0012 D8). The S2 core flow (note [0013](../../docs/0013-s2-onboarding.md) D2, D3, D7) is implemented and tested without sockets; its Docker checks are in `docker/run-s2.sh` (0013 D10). Stage 3 brief 3 adds the optional admission gate (0014 D14, D15). See [STATUS.md](../../STATUS.md).
 
 ## S1 library part (note 0012 D3, D9, D10)
 
@@ -168,6 +168,34 @@ model order. The peer model is refreshed in the eviction order only after a succ
   refresh the model. Eviction removes the agent's `em_config` chains, then its radio nodes,
   links and per-radio state (`reset_radio_per_radio_state`), and logs
   `peer model evicted, the table is full`.
+
+### Admission gate (0014 D14, D15, erratum E3)
+
+The gate is on only when the reset file has an `em-rs:Config` section: `main` loads it with
+`em_db::load_config_file`, `CtrlConfig::policy` carries it, and `CtrlCore::with_policy` turns it on
+(log line `admission gate admission_gate=true`). Without the section nothing below applies.
+
+- `src/admission.rs` is pure. `transition` is the D15 table (every other pair is `Invalid`).
+  `Admissions` keeps the durable Approved, Rejected and AutoRejected entries in file order (names
+  kept), Discovered devices in memory (at most 256, oldest first contact evicted), the discovery
+  timer from first contact (never extended), the AutoRejected capacity (oldest dropped first) and
+  one cap of 256 on Approved plus Rejected (I10).
+- A routed Search from an unknown device makes it Discovered. Peer-model eviction skips Approved and
+  Rejected devices; when only those remain, the Search is answered and no model is created.
+- The M1 gate: Approved gets M2 (still the global list until brief 4); Rejected, Discovered,
+  AutoRejected and unknown devices get one Tear Down, logged `device rejected` or
+  `device pending approval` (I11). A non-admitted device with a peer model, naming a radio it already
+  has or a new one while under the radio cap, goes through the normal radio flow with zero BSSs and reaches
+  `topo_synchronized` (I15, 0005 A2: our agent lists the radio as an interface; the controller
+  tolerates agents that send none).
+- `intentional-difference:admission-gate`: every valid M1 is answered, except, until brief 4, an M1
+  for the sender's radio in `wsc_m2_sent` (still ignored, the S2 rule). An M1 from a sender without a
+  peer model (upstream drops it, `em_ctrl.cpp:1254-1257`), at the four-radio cap naming a new radio, or (non-admitted)
+  naming another agent's radio gets a Tear Down built from the M1 alone, logged with its reason, and
+  changes no controller state, so that radio does not enter topology synchronization; the device's
+  other radios are unaffected (I12, E3 item 7).
+  Only an admitted device's M1 refreshes its model in the eviction order (I13).
+- Not yet: the save of AutoRejected entries (brief 7), the wake (brief 6), admin requests (brief 7).
 
 ## Running (note 0012 D7, D9)
 

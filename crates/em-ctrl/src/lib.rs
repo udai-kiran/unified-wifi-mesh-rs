@@ -7,6 +7,7 @@
 //! model, answers each M1 with M2 and drives `em_config` until the agent's Topology
 //! Response. It is driven by explicit inputs and has no sockets and no runtime; the event
 //! loop run ([`run`]) moves inputs in and frames out.
+//! The optional admission gate (0014 D14, D15) decides who gets credentials.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -22,10 +23,12 @@ use em_orch::{Orchestrator, RoleEffect};
 use em_types::{MacAddr, MsgType};
 use em_utils::SortedVecMap;
 
+use crate::admission::Admissions;
 use crate::networks::Networks;
 use crate::rules::{CtrlNodes, CtrlRules};
 
 mod actor;
+mod admission;
 pub mod cli;
 mod networks;
 mod rules;
@@ -134,10 +137,20 @@ pub struct CtrlCore<R: RandomSource = ProductionRandom> {
     registered: bool,
     models: SortedVecMap<MacAddr, PeerModel>,
     /// AL MACs of `models`, least recently heard from first. A Search, an M1 whose M2 was
-    /// built and validated (an ignored or refused one does not count) and a Topology Response
-    /// move the agent to the back (0014 D18 R3).
+    /// built and validated (an ignored M1 does not count; with the admission gate, only an
+    /// admitted sender's M1, 0014 E3 I13) and a Topology Response move the agent to the back
+    /// (0014 D18 R3).
     model_order: VecDeque<MacAddr>,
     networks: Networks,
+    /// The admission gate; `None` when the reset file has no `em-rs:Config` section, in which case
+    /// there is no gate (0014 D14).
+    admission: Option<Admissions>,
+    /// The device profiles, in file order; the per-device M2 selection uses them (Stage 3 brief 4).
+    #[allow(
+        dead_code,
+        reason = "read by the per-device M2 selection, Stage 3 brief 4"
+    )]
+    profiles: Vec<(String, em_db::DeviceProfile)>,
     random: R,
     /// The clock for the M2 build timing; a fixed one makes replays repeatable.
     measure_now: fn() -> Instant,
@@ -196,6 +209,8 @@ impl<R: RandomSource> CtrlCore<R> {
             models: SortedVecMap::new(),
             model_order: VecDeque::new(),
             networks: Networks::new(networks),
+            admission: None,
+            profiles: Vec::new(),
             random,
             measure_now,
             m2_handoff: if drop_first_m2 {
@@ -208,6 +223,21 @@ impl<R: RandomSource> CtrlCore<R> {
             orch_deadline: None,
             outbox: Vec::new(),
         }
+    }
+
+    /// Turns on the admission gate and keeps the device profiles from the reset file's
+    /// `em-rs:Config` section (0014 D3, D14, D15). Without it there is no gate.
+    #[must_use]
+    pub fn with_policy(mut self, policy: em_db::Policy) -> Self {
+        let em_db::Policy {
+            base_mac: _,
+            profiles,
+            devices,
+            admission,
+        } = policy;
+        self.admission = Some(Admissions::new(devices, &admission));
+        self.profiles = profiles;
+        self
     }
 
     /// The node table, for logging and tests.
@@ -284,9 +314,12 @@ impl<R: RandomSource> CtrlCore<R> {
         std::mem::take(&mut self.outbox)
     }
 
-    /// Runs whatever is due at `now`: an orchestrator pass, then the proto tick of each due
-    /// radio node. While unregistered no proto tick runs.
+    /// Runs whatever is due at `now`: discovery timeouts, an orchestrator pass, then the
+    /// proto tick of each due radio node. While unregistered no proto tick runs.
     pub fn tick(&mut self, now: Instant) -> Vec<Frame> {
+        if let Some(admission) = &mut self.admission {
+            admission.tick(now);
+        }
         if self.orch_deadline.is_some_and(|due| due <= now) {
             self.run_pass(now, true);
         }
@@ -315,7 +348,11 @@ impl<R: RandomSource> CtrlCore<R> {
         } else {
             None
         };
-        [self.orch_deadline, proto].into_iter().flatten().min()
+        let admission = self.admission.as_ref().and_then(Admissions::next_deadline);
+        [self.orch_deadline, proto, admission]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     fn handle_search(&mut self, cmdu: &[u8], now: Instant) {
@@ -351,6 +388,9 @@ impl<R: RandomSource> CtrlCore<R> {
         // so it happens whatever the handler did. It is applied after the
         // handler's frames are handed over (0012 D3).
         self.commit_peer(&route, now);
+        if let Some(admission) = &mut self.admission {
+            admission.searched(route.al_mac, now);
+        }
     }
 
     fn commit_peer(&mut self, route: &SearchRoute, now: Instant) {
@@ -360,7 +400,15 @@ impl<R: RandomSource> CtrlCore<R> {
             tracing::info!(agent = %route.al_mac, "existing peer model");
         } else {
             if self.models.len() >= MAX_PEER_MODELS {
-                self.evict_least_recent_model(now);
+                let Some(position) = self.model_order.iter().position(|&mac| {
+                    self.admission
+                        .as_ref()
+                        .is_none_or(|admission| !admission.is_decided(mac))
+                }) else {
+                    tracing::warn!(agent = %route.al_mac, "peer model not created: the table holds only approved and rejected devices");
+                    return;
+                };
+                self.evict_least_recent_model(position, now);
             }
             self.model_order.push_back(route.al_mac);
             self.models.insert(
@@ -391,8 +439,9 @@ impl<R: RandomSource> CtrlCore<R> {
     /// here the model heard from least recently goes, with everything the agent owns: its
     /// `em_config` chains first, then its radio nodes, links and per-radio state. Nothing of
     /// the agent is left to tick, time out or be sent a Renew.
-    fn evict_least_recent_model(&mut self, now: Instant) {
-        let Some(evicted) = self.model_order.pop_front() else {
+    /// With the admission gate on, Approved and Rejected agents are skipped (0014 D14).
+    fn evict_least_recent_model(&mut self, position: usize, now: Instant) {
+        let Some(evicted) = self.model_order.remove(position) else {
             return;
         };
         self.models.remove(&evicted);

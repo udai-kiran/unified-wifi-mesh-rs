@@ -133,6 +133,13 @@ impl Harness {
             for frame in self.core.tick(self.now) {
                 self.frames.push((offset, frame));
             }
+            if let Some(d) = self
+                .core
+                .next_deadline()
+                .filter(|&d| d <= self.now && d == due)
+            {
+                panic!("deadline {d:?} did not advance after tick");
+            }
         }
         self.now = self.now.max(end);
     }
@@ -271,6 +278,55 @@ impl Harness {
             .collect();
         let cmdu = topology::build_response(agent, &view, 5, false).unwrap();
         self.send(agent, &cmdu);
+    }
+
+    /// A Topology Response from the agent after all its BSSs were torn down.
+    fn response_with_zero_bsses(&mut self, agent: MacAddr, radios: &[MacAddr], msg_id: u16) {
+        let view: Vec<Radio<'_>> = radios
+            .iter()
+            .map(|&ruid| Radio { ruid, bsses: &[] })
+            .collect();
+        let cmdu = topology::build_response(agent, &view, msg_id, false).unwrap();
+        self.send(agent, &cmdu);
+    }
+
+    /// A non-conforming agent's response with no local interface. Upstream's builder lists only BSS
+    /// interfaces (`ba4180b:src/em/config/em_configuration.cpp:1171-1210`), but its own validation
+    /// then stops the send (`:1859-1867`), so this form comes from other implementations.
+    fn response_with_zero_local_interfaces(
+        &mut self,
+        agent: MacAddr,
+        radios: &[MacAddr],
+        msg_id: u16,
+    ) {
+        let view: Vec<Radio<'_>> = radios
+            .iter()
+            .map(|&ruid| Radio { ruid, bsses: &[] })
+            .collect();
+        let cmdu = topology::build_response(agent, &view, msg_id, false).unwrap();
+        let (_, area) = CmduHeader::parse(&cmdu).unwrap();
+        let mut offset = cmdu.len() - area.len();
+        for tlv in TlvIter::new(area).map(Result::unwrap) {
+            let end = offset + 3 + tlv.value.len();
+            if tlv.tlv_type == TlvType::DEVICE_INFORMATION {
+                let mut response = Vec::from(&cmdu[..=offset]);
+                response.extend_from_slice(&7_u16.to_be_bytes());
+                response.extend_from_slice(&agent.octets());
+                response.push(0);
+                response.extend_from_slice(&cmdu[end..]);
+
+                let (_, area) = CmduHeader::parse(&response).unwrap();
+                let device = TlvIter::new(area)
+                    .map(Result::unwrap)
+                    .find(|tlv| tlv.tlv_type == TlvType::DEVICE_INFORMATION)
+                    .unwrap();
+                assert_eq!(3 + device.value.len(), 10);
+                self.send(agent, &response);
+                return;
+            }
+            offset = end;
+        }
+        panic!("Topology Response is missing Device Information");
     }
 }
 
@@ -1580,4 +1636,340 @@ fn a_pending_stage_of_the_agent_is_dropped_silently_by_a_non_topology_cancel() {
     assert_eq!(harness.renews_for(AGENT, FreqBand::BAND_5_GHZ), 0);
     assert_eq!(harness.renews_for(OTHER_AGENT, FreqBand::BAND_5_GHZ), 0);
     assert_ne!(harness.state(OTHER_RADIO), CtrlState::Misconfigured);
+}
+
+/// The ordinary reset rows with admission enabled (0014 D14, D15).
+const GATED_RESET: &str = r#"{
+  "em-rs:Config": {
+    "version": 1,
+    "device_profiles": {"home": {"bands": {"5": ["front", "back"], "2.4": ["front"]}}},
+    "devices": {
+      "02:00:00:00:00:01": {"state": "approved", "device_profile": "home"},
+      "02:00:00:00:00:07": {"state": "rejected"}
+    },
+    "admission": {"shared_with_upstream": false, "discovery_timeout_secs": 60}
+  },
+  "wfa-dataelements:Reset": {
+    "NetworkSSIDList": [
+      {"SSID": "front", "PassPhrase": "front-pass", "Band": ["2.4", "5"], "Enable": true,
+       "HaulType": ["Fronthaul"], "AuthType": "WPA2 Personal"},
+      {"SSID": "back", "PassPhrase": "back-pass", "Band": ["2.4", "5"], "Enable": true,
+       "HaulType": ["Backhaul"], "AuthType": "WPA3 Personal"}
+    ]
+  }
+}"#;
+
+impl Harness {
+    fn gated(reset: &str) -> Self {
+        let start = fixed_now();
+        let config = em_db::load_config_str(reset).unwrap();
+        let mut core = CtrlCore::with_sources(
+            config.networks,
+            false,
+            SeededRandom::new(CORE_SEED),
+            fixed_now,
+        )
+        .with_policy(config.policy.unwrap());
+        core.registered(CONTROLLER).unwrap();
+        Self {
+            core,
+            peer_random: SeededRandom::new(PEER_SEED),
+            start,
+            now: start,
+            frames: Vec::new(),
+            ids: MsgIdCounter::new(),
+        }
+    }
+}
+
+fn assert_tear_down(harness: &Harness, agent: MacAddr, mut radio: AgentRadio) {
+    let m2s = harness.frames_of(MsgType::AP_AUTOCONFIGURATION_WSC);
+    assert_eq!(m2s.len(), 1);
+    let frame = m2s[0].1;
+    assert_eq!(frame.remote, agent);
+    assert_eq!(wsc_count(&frame.cmdu), 1);
+    let configs = wsc::accept_m2(
+        &mut radio.session,
+        AgentState::WscM2Pending,
+        CONTROLLER,
+        &frame.cmdu,
+    )
+    .unwrap();
+    assert_eq!(configs.len(), 1);
+    assert_eq!(configs[0].ssid, b"");
+    assert!(configs[0].network_key.is_empty());
+    assert!(configs[0].multi_ap.tear_down);
+}
+
+#[test]
+fn an_approved_agent_gets_the_same_multi_bss_m2_as_without_the_gate() {
+    let mut ungated = Harness::new();
+    ungated.search(AGENT);
+    ungated.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+
+    let mut harness = Harness::gated(GATED_RESET);
+    harness.search(AGENT);
+    let mut radio = harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    let m2s = harness.frames_of(MsgType::AP_AUTOCONFIGURATION_WSC);
+    assert_eq!(m2s.len(), 1);
+    let frame = m2s[0].1;
+    assert_eq!(
+        frame,
+        ungated.frames_of(MsgType::AP_AUTOCONFIGURATION_WSC)[0].1
+    );
+    let configs = wsc::accept_m2(
+        &mut radio.session,
+        AgentState::WscM2Pending,
+        CONTROLLER,
+        &frame.cmdu,
+    )
+    .unwrap();
+    assert_eq!(configs.len(), 2);
+    assert_eq!(configs[0].ssid, b"front");
+    assert!(configs[0].multi_ap.fronthaul_bss);
+    assert_eq!(configs[1].ssid, b"back");
+    assert!(configs[1].multi_ap.backhaul_bss);
+    // The same event pass advances WscM2Sent to TopoSyncPending.
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSyncPending);
+}
+
+#[test]
+fn a_rejected_agent_gets_tear_down_and_proceeds_to_topology_queries() {
+    let mut harness = Harness::gated(GATED_RESET);
+    harness.search(OTHER_AGENT);
+    let radio = harness.m1(OTHER_AGENT, OTHER_RADIO, FreqBand::BAND_5_GHZ);
+    assert_tear_down(&harness, OTHER_AGENT, radio);
+    // The same event pass advances WscM2Sent to TopoSyncPending.
+    assert_eq!(harness.state(OTHER_RADIO), CtrlState::TopoSyncPending);
+
+    harness.run_for(2 * SECOND);
+    let queries = harness.frames_of(MsgType::TOPOLOGY_QUERY);
+    assert_eq!(queries.len(), 2);
+    assert!(queries.iter().all(|(_, frame)| frame.remote == OTHER_AGENT));
+}
+
+#[test]
+fn an_unknown_agent_is_discovered_on_search_and_gets_tear_down() {
+    let mut harness = Harness::gated(GATED_RESET);
+    let unknown = filler_agent(0);
+    harness.search(unknown);
+    assert_eq!(
+        harness.core.admission.as_ref().unwrap().state(unknown),
+        Some(crate::admission::State::Discovered)
+    );
+    let radio = harness.m1(unknown, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_tear_down(&harness, unknown, radio);
+}
+
+#[test]
+fn with_admission_an_m1_without_a_peer_model_gets_tear_down_without_creating_state() {
+    for agent in [AGENT, OTHER_AGENT, filler_agent(0)] {
+        let mut harness = Harness::gated(GATED_RESET);
+        let radio = harness.m1(agent, RADIO_5, FreqBand::BAND_5_GHZ);
+        assert_eq!(harness.frames.len(), 1);
+        assert_tear_down(&harness, agent, radio);
+        harness.assert_radio_absent(RADIO_5);
+        assert!(harness.core.models.is_empty());
+        assert!(harness.core.model_order.is_empty());
+        assert!(harness.core.next_deadline().is_none());
+        assert!(!harness.has_em_config_command(RADIO_5));
+    }
+}
+
+#[test]
+fn discovery_times_out_from_first_search_even_while_unregistered() {
+    let mut harness = Harness::gated(GATED_RESET);
+    let unknown = filler_agent(0);
+    harness.search(unknown);
+    let deadline = harness.now + 60 * SECOND;
+    assert_eq!(harness.core.next_deadline(), Some(deadline));
+    harness.run_for(30 * SECOND);
+    harness.search(unknown);
+    harness.core.unregistered();
+    assert_eq!(harness.core.next_deadline(), Some(deadline));
+    harness.run_for(31 * SECOND);
+    assert_eq!(
+        harness.core.admission.as_ref().unwrap().state(unknown),
+        Some(crate::admission::State::AutoRejected)
+    );
+    assert!(harness.core.next_deadline().is_none());
+}
+
+#[test]
+fn a_full_peer_table_evicts_the_oldest_unknown_instead_of_the_approved_agent() {
+    let mut harness = Harness::gated(GATED_RESET);
+    harness.search(AGENT);
+    fill_models(&mut harness, 255);
+    assert_eq!(harness.core.models.len(), 256);
+    assert_eq!(harness.core.model_order.front(), Some(&AGENT));
+
+    let newcomer = filler_agent(1000);
+    harness.search(newcomer);
+    assert_eq!(harness.core.models.len(), 256);
+    assert!(harness.core.peer(AGENT).is_some());
+    assert!(harness.core.peer(filler_agent(0)).is_none());
+    assert!(harness.core.peer(filler_agent(1)).is_some());
+    assert!(harness.core.peer(newcomer).is_some());
+}
+
+#[test]
+fn a_search_gets_a_response_without_a_new_peer_when_all_models_are_decided() {
+    let devices = (0..256)
+        .map(|index| format!(r#""{}":{{"state":"rejected"}}"#, filler_agent(index)))
+        .collect::<Vec<_>>()
+        .join(",");
+    let reset = format!(
+        r#"{{"em-rs:Config":{{"version":1,"device_profiles":{{"home":{{"bands":{{"5":["front"]}}}}}},
+             "devices":{{{devices}}},"admission":{{"shared_with_upstream":false}}}},{}"#,
+        &RESET[1..]
+    );
+    let mut harness = Harness::gated(&reset);
+    fill_models(&mut harness, 256);
+    assert_eq!(harness.core.models.len(), 256);
+    harness.frames.clear();
+
+    let newcomer = filler_agent(1000);
+    harness.search(newcomer);
+    let responses = harness.frames_of(MsgType::AP_AUTOCONFIGURATION_RESPONSE);
+    assert_eq!(responses.len(), 1);
+    assert_eq!(responses[0].1.remote, newcomer);
+    assert!(harness.core.peer(newcomer).is_none());
+    assert_eq!(harness.core.models.len(), 256);
+    assert_eq!(
+        harness.core.admission.as_ref().unwrap().state(newcomer),
+        Some(crate::admission::State::Discovered)
+    );
+}
+
+// intentional-difference:admission-gate: upstream drops an M1 from an agent without a data model
+#[test]
+fn the_gate_answers_the_same_model_less_m1_that_upstream_drops() {
+    let mut gated = Harness::gated(GATED_RESET);
+    let mut ungated = Harness::new();
+    let (m1, session) = gated.build_m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+
+    gated.send(AGENT, &m1);
+    assert_eq!(gated.frames.len(), 1);
+    assert_tear_down(&gated, AGENT, AgentRadio { session });
+
+    ungated.send(AGENT, &m1);
+    assert_eq!(ungated.frames, []);
+}
+
+fn assert_refused_sender_cannot_take_radio(sender: MacAddr) {
+    let mut harness = Harness::gated(GATED_RESET);
+    harness.search(AGENT);
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    harness.search(sender);
+    harness.run_for(Duration::from_millis(100));
+    harness.frames.clear();
+
+    assert_eq!(harness.owner(RADIO_5), Some(AGENT));
+    let state = harness.state(RADIO_5);
+    let chain_agent = harness.chain_agent(RADIO_5);
+    assert_eq!(chain_agent, Some(AGENT));
+    let chain = harness.core.orch.active(key(RADIO_5)).unwrap().chain;
+    let deadline = harness.proto_deadline(RADIO_5).unwrap();
+
+    let radio = harness.m1(sender, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_eq!(harness.frames.len(), 1);
+    assert_tear_down(&harness, sender, radio);
+    assert_eq!(harness.owner(RADIO_5), Some(AGENT));
+    assert_eq!(harness.state(RADIO_5), state);
+    assert_eq!(harness.chain_agent(RADIO_5), chain_agent);
+    assert_eq!(harness.core.orch.active(key(RADIO_5)).unwrap().chain, chain);
+    assert_eq!(harness.proto_deadline(RADIO_5), Some(deadline));
+}
+
+#[test]
+fn a_pending_sender_gets_tear_down_without_taking_another_agents_radio() {
+    assert_refused_sender_cannot_take_radio(filler_agent(0));
+}
+
+#[test]
+fn a_rejected_sender_gets_tear_down_without_taking_another_agents_radio() {
+    assert_refused_sender_cannot_take_radio(OTHER_AGENT);
+}
+
+#[test]
+fn with_admission_a_fifth_radio_gets_tear_down_without_changing_the_other_radios() {
+    let mut harness = Harness::gated(GATED_RESET);
+    harness.search(AGENT);
+    let radios = [0, 1, 2, 3].map(|n| radio_mac(1, n));
+    for radio in radios {
+        harness.m1(AGENT, radio, FreqBand::BAND_5_GHZ);
+    }
+    harness.run_for(Duration::from_millis(100));
+    harness.frames.clear();
+    let radio_state = |harness: &Harness| {
+        radios.map(|radio| {
+            (
+                harness.owner(radio),
+                harness.state(radio),
+                harness.chain_agent(radio),
+                harness.proto_deadline(radio),
+            )
+        })
+    };
+    let before = radio_state(&harness);
+
+    let fifth = radio_mac(1, 4);
+    let radio = harness.m1(AGENT, fifth, FreqBand::BAND_5_GHZ);
+
+    assert_eq!(harness.frames.len(), 1);
+    assert_tear_down(&harness, AGENT, radio);
+    harness.assert_radio_absent(fifth);
+    assert_eq!(radio_state(&harness), before);
+}
+
+#[test]
+fn with_admission_only_the_approved_agents_m1_refreshes_its_peer_model() {
+    let mut harness = Harness::gated(GATED_RESET);
+    let pending = filler_agent(0);
+    harness.search(pending);
+    harness.search(AGENT);
+    harness.search(OTHER_AGENT);
+    harness.frames.clear();
+    assert_eq!(harness.core.model_order, [pending, AGENT, OTHER_AGENT]);
+
+    let radio = harness.m1(pending, OTHER_RADIO, FreqBand::BAND_5_GHZ);
+    assert_tear_down(&harness, pending, radio);
+    assert_eq!(harness.core.model_order, [pending, AGENT, OTHER_AGENT]);
+
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_eq!(harness.core.model_order, [pending, OTHER_AGENT, AGENT]);
+}
+
+#[test]
+fn a_rejected_agent_with_zero_bsses_reaches_topo_synchronized() {
+    for zero_local_interfaces in [false, true] {
+        let mut harness = Harness::gated(GATED_RESET);
+        harness.search(OTHER_AGENT);
+        let radio = harness.m1(OTHER_AGENT, OTHER_RADIO, FreqBand::BAND_5_GHZ);
+        assert_tear_down(&harness, OTHER_AGENT, radio);
+        assert_eq!(harness.state(OTHER_RADIO), CtrlState::TopoSyncPending);
+
+        harness.run_for(SECOND);
+        let queries = harness.frames_of(MsgType::TOPOLOGY_QUERY);
+        let (_, query) = queries.last().unwrap();
+        assert_eq!(query.remote, OTHER_AGENT);
+        let msg_id = header_of(&query.cmdu).msg_id;
+        if zero_local_interfaces {
+            // intentional-difference:zero-local-interfaces
+            harness.response_with_zero_local_interfaces(OTHER_AGENT, &[OTHER_RADIO], msg_id);
+        } else {
+            // intentional-difference:radio-interface-without-bss
+            harness.response_with_zero_bsses(OTHER_AGENT, &[OTHER_RADIO], msg_id);
+        }
+        assert_eq!(harness.state(OTHER_RADIO), CtrlState::TopoSynchronized);
+
+        harness.run_for(60 * SECOND);
+        assert!(
+            harness
+                .frames_of(MsgType::AP_AUTOCONFIGURATION_RENEW)
+                .iter()
+                .all(|(_, frame)| frame.remote != OTHER_AGENT)
+        );
+        assert_eq!(harness.state(OTHER_RADIO), CtrlState::TopoSynchronized);
+    }
 }

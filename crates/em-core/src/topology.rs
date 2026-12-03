@@ -114,6 +114,12 @@ fn upstream_media(bss: &Bss<'_>) -> [u8; 10] {
 /// The response retains the Query MID. The default empty MLD and TID policy
 /// reflect the S2 fake platform's lack of MLD configuration.
 ///
+/// intentional-difference:radio-interface-without-bss: upstream lists one interface per BSS
+/// only (`ba4180b:src/em/config/em_configuration.cpp:1171-1210`), so a radio with no BSS adds
+/// none and a device whose radios have no BSS gives a Device Information with zero interfaces,
+/// which IEEE 1905.1 Table 6-10 does not allow; here such a radio is listed itself, media type 0x0108 with no media-specific
+/// octets (`EasyMesh` Table 14).
+///
 /// # Errors
 /// Returns an encoding error for invalid SSIDs, counts or message size.
 pub fn build_response(
@@ -141,6 +147,11 @@ pub fn build_response(
     let mut vendor_radios = Vec::new();
     let mut interfaces = Vec::new();
     for radio in radios {
+        interfaces.extend(radio.bsses.is_empty().then_some(LocalInterface {
+            mac: radio.ruid,
+            media_type: MediaType::from(0x0108),
+            media_info: &[],
+        }));
         let mut op_bsses = Vec::new();
         let mut report_bsses = Vec::new();
         let mut vendor_bsses = Vec::new();
@@ -417,6 +428,100 @@ mod tests {
             .unwrap()
             .is_some()
         );
+    }
+
+    // intentional-difference:radio-interface-without-bss
+    #[test]
+    fn response_round_trips_a_radio_with_zero_bsses() {
+        let radios = [Radio {
+            ruid: RADIO1,
+            bsses: &[],
+        }];
+        let response = build_response(AL, &radios, 42, false).unwrap();
+        let parsed = parse_response(&response, &[], 3).unwrap();
+
+        assert_eq!(parsed.device.al_mac, AL);
+        assert_eq!(
+            parsed.device.interfaces,
+            [LocalInterface {
+                mac: RADIO1,
+                media_type: MediaType::from(0x0108),
+                media_info: &[],
+            }]
+        );
+        assert_eq!(parsed.operational_bss.radios.len(), 1);
+        assert_eq!(parsed.operational_bss.radios[0].ruid, RADIO1);
+        assert_eq!(parsed.operational_bss.radios[0].bsses, []);
+
+        let (_, area) = CmduHeader::parse(&response).unwrap();
+        let device = TlvIter::new(area)
+            .map(Result::unwrap)
+            .find(|tlv| tlv.tlv_type == TlvType::DEVICE_INFORMATION)
+            .unwrap();
+        assert_eq!(3 + device.value.len(), 19);
+    }
+
+    #[test]
+    fn three_radios_middle_one_without_bsses_list_interfaces_in_radio_order() {
+        // The radio without BSSs sits between two with BSSs, so moving such radios to the front
+        // or to the end of the list fails.
+        const RADIO3: MacAddr = MacAddr::new([2, 0, 0, 0, 0, 6]);
+        let first = [bss(BSSID1, b"front")];
+        let third = [bss(BSSID2, b"back")];
+        let radios = [
+            Radio {
+                ruid: RADIO1,
+                bsses: &first,
+            },
+            Radio {
+                ruid: RADIO2,
+                bsses: &[],
+            },
+            Radio {
+                ruid: RADIO3,
+                bsses: &third,
+            },
+        ];
+        let response = build_response(AL, &radios, 42, false).unwrap();
+        let parsed = parse_response(&response, &[b"front", b"back"], 3).unwrap();
+
+        let macs: Vec<MacAddr> = parsed.device.interfaces.iter().map(|i| i.mac).collect();
+        assert_eq!(macs, [BSSID1, RADIO2, BSSID2]);
+        assert_eq!(
+            parsed.device.interfaces[1],
+            LocalInterface {
+                mac: RADIO2,
+                media_type: MediaType::from(0x0108),
+                media_info: &[],
+            }
+        );
+    }
+
+    // Decision C (0005 A2): the controller tolerates a non-conforming zero-interface Device Information.
+    #[test]
+    fn a_zero_interface_device_information_from_another_agent_parses() {
+        let radios = [Radio {
+            ruid: RADIO1,
+            bsses: &[],
+        }];
+        let response = build_response(AL, &radios, 42, false).unwrap();
+        let (head, area) = CmduHeader::parse(&response).unwrap();
+        let mut builder = MsgBuilder::new(&head, AL_SAP_BUDGET);
+        let mut device_value = [0; 7];
+        device_value[..6].copy_from_slice(&AL.octets());
+        for tlv in TlvIter::new(area).map(Result::unwrap) {
+            let value = if tlv.tlv_type == TlvType::DEVICE_INFORMATION {
+                &device_value
+            } else {
+                tlv.value
+            };
+            builder.tlv(tlv.tlv_type, value);
+        }
+        let response = builder.finish().unwrap();
+        let parsed = parse_response(&response, &[], 3).unwrap();
+
+        assert_eq!(parsed.device.al_mac, AL);
+        assert_eq!(parsed.device.interfaces, []);
     }
 
     #[test]
