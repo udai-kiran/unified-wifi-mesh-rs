@@ -20,7 +20,7 @@ use em_core::configuration::build_search;
 use em_core::wsc::{self, Identity, M1Params, Session};
 use em_crypto::rand::OsRandom;
 use em_ctrl::{ActorError, CtrlConfig, run};
-use em_db::load_reset_str;
+use em_db::{ResetConfig, load_config_str};
 use em_msg::bodies::{
     ApRadioAdvancedCapabilities, ApRadioBasicCapabilities, BasicOperatingClass,
     Profile2ApCapability,
@@ -90,11 +90,36 @@ struct Running {
     stop: oneshot::Sender<()>,
 }
 
+/// `RESET` with a minimal `em-rs:Config` section: `AGENT` is not in it, so the gate holds it.
+const GATED_RESET: &str = r#"{
+  "em-rs:Config": {
+    "version": 1,
+    "device_profiles": {"home": {"bands": {"5": ["front"]}}},
+    "devices": {},
+    "admission": {"shared_with_upstream": false}
+  },
+  "wfa-dataelements:Reset": {"NetworkSSIDList": [
+    {"SSID": "front", "PassPhrase": "front-pass", "Band": ["5"], "Enable": true,
+     "HaulType": ["Fronthaul"], "AuthType": "WPA2 Personal"}]}
+}"#;
+
 fn start(service: &FakeService) -> Running {
+    start_with(service, load_config_str(RESET).unwrap())
+}
+
+fn start_gated(service: &FakeService) -> Running {
+    start_with(service, load_config_str(GATED_RESET).unwrap())
+}
+
+fn start_with(service: &FakeService, reset: ResetConfig) -> Running {
+    let ResetConfig {
+        networks, policy, ..
+    } = reset;
     let config = CtrlConfig {
         control_path: service.control_path(),
         data_path: service.data_path(),
-        networks: load_reset_str(RESET).unwrap(),
+        networks,
+        policy,
         drop_first_m2: false,
     };
     let (stop, stopped) = oneshot::channel::<()>();
@@ -171,6 +196,42 @@ async fn a_reconnect_logs_the_lost_link_before_the_new_session() {
     assert!(
         registered < lost && lost < new_session,
         "wrong order:\n{logs}"
+    );
+}
+
+/// The section turns the gate on: an agent the policy does not know is logged as pending
+/// (0014 D3, D14). Without the section the same Search does not log it.
+#[tokio::test(start_paused = true)]
+async fn a_reset_file_with_the_section_turns_on_the_admission_gate() {
+    capture_logs();
+    let service = FakeService::new();
+    let running = start_gated(&service);
+    let mut session = service.accept_and_respond(CONTROLLER, SUCCESS).await;
+    expect_answered(&mut session, 1).await;
+    running.stop.send(()).unwrap();
+    assert!(finished(running.handle).await.is_ok());
+
+    let logs = captured_logs();
+    assert!(
+        logs.contains("device discovered, pending approval"),
+        "no pending line in:\n{logs}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_the_section_the_admission_gate_stays_off() {
+    capture_logs();
+    let service = FakeService::new();
+    let running = start(&service);
+    let mut session = service.accept_and_respond(CONTROLLER, SUCCESS).await;
+    expect_answered(&mut session, 1).await;
+    running.stop.send(()).unwrap();
+    assert!(finished(running.handle).await.is_ok());
+
+    let logs = captured_logs();
+    assert!(
+        !logs.contains("device discovered, pending approval"),
+        "unexpected pending line in:\n{logs}"
     );
 }
 

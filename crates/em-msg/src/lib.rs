@@ -32,7 +32,7 @@
 //! | [`builder`] | [`MsgBuilder`] and the size budgets | `em_msg_builder_t`, `add_tlv` |
 //! | [`wsc`] | [`wsc_msg_type`], [`WscAttrIter`], [`write_wsc_attr`], [`WscAttribute`], [`WscAttrId`] | `em_configuration_t::get_wsc_msg_type`; the WSC attribute walker and writer (note 0009 D5); the typed WSC attributes of M1, M2 and Encrypted Settings, with the Multi-AP and haul-type Vendor Extensions (note 0009 D5, A9) |
 //! | [`tables`] | [`TABLES`], the 70 validation tables | the table functions of `em_msg_t` |
-//! | [`spec_min`] | [`SPEC_MIN_LENS`](spec_min::SPEC_MIN_LENS), lower minimums for 26 rows | upstream's minimum for those rows in `validate`; the upstream tables are kept as they are |
+//! | [`spec_min`] | [`SPEC_MIN_LENS`](spec_min::SPEC_MIN_LENS), lower minimums for 27 rows | upstream's minimum for those rows in `validate`; the upstream tables are kept as they are |
 //! | [`mod@validate`] | [`validate()`] | `em_msg_t::validate` |
 //!
 //! Depends only on `em-types`, no `unsafe`.

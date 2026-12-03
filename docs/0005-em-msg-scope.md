@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | **Accepted** (2026-11-18, user), rev 2 after two review rounds plus round-2 wording fixes. Amendment A1 (2026-11-20, note 0009) |
+| Status | **Accepted** (2026-11-18, user), rev 2 after two review rounds plus round-2 wording fixes. Amendment A1 (2026-11-20, note 0009); A2 (2026-12-03, note 0014) |
 | Date | 2026-11-18 |
 | Upstream | `rdkcentral/unified-wifi-mesh` @ `ba4180ba36748629f10c20babc4320dd69c9db4f` |
 | Affects | `em-msg`; boundaries with `em-transport` (Ethernet header, size budgets) and `em-core` (TLV bodies, profile policy) |
@@ -239,6 +239,42 @@ D3 changes in one place. 0009 D3 (audit line 321; user decision) has the encoder
 
 The count of `em_base.h` rows assigned to `em-msg` is 219, not 216 (three wire-only types moved
 from `em-dm` on 2026-11-19).
+
+### A2 (2026-12-03, note 0014 Stage 3 brief 3): Device Information with zero local interfaces
+
+A device that the admission gate refuses (0014 D14) gets a Tear Down M2 and has no BSS. Its Topology
+Response then carries a Device Information TLV with zero local interfaces: 3 + 6 (AL MAC) + 1
+(number of local interfaces, k = 0) = 10 octets. Upstream's minimum for that row is 19
+(`ba4180b:src/em/em_msg.cpp:775`, `topo_resp` row 0), so the controller rejected the Response, never
+reached `topo_synchronized`, and sent a Renew every 40 s. Upstream's own agent *builds* the same short
+TLV when it has no BSS (`em_configuration.cpp:1171-1210` lists one interface per BSS), but validates its
+own Response against the same 19 before sending and returns without sending it (`ba4180b:src/em/config/em_configuration.cpp:1859-1867`, `src/em/em_msg.cpp:775`);
+so an upstream agent with no BSS sends no Topology Response at all, and the 10-octet form reaches a
+controller only from other implementations (as it did from the port's agent before B). A first
+version of this text said upstream's agent sends it; Codex review round 4 corrected that.
+
+**The spec does not allow it.** The published TLV spec audit ([tlv-spec-audit.md](tlv-spec-audit.md),
+row 314) concludes that IEEE 1905.1 Table 6-10 repeats the interface group "k – 1 times", so one
+interface is always present and upstream's 19 is the spec minimum. (A preliminary minimum-length
+worksheet had computed 10 for k = 0 and flagged it as unsure; the published audit settled it as 19.)
+A first version of this amendment cited the worksheet as the spec reading; Codex review round 2 of
+Stage 3 brief 3 caught it, and this text replaces it.
+
+**User decision B + C (2026-12-03):**
+- **B, our agent conforms.** `em-core`'s `build_response` lists a radio with no BSS as a local
+  interface itself (its RUID, media type `0x0108` with no media-specific octets, EasyMesh Table 14),
+  so the port's agent always sends at least one interface (19 octets). This makes only the zero-BSS
+  case conform: an interface for a BSS still carries upstream's 10 media-specific octets with `0x0108`,
+  which audit row 311 flags (EasyMesh Table 14 gives n = 0); that is unchanged here.
+  Tag `intentional-difference:radio-interface-without-bss`.
+- **C, the controller tolerates other agents.** Validation accepts a Topology Response's Device
+  Information down to 10 octets (zero interfaces), so an agent that sends that non-conforming form
+  still reaches `topo_synchronized` (not upstream's, which sends nothing in that case, see above; the
+  tests use a synthetic response). This is a receive-side
+  compatibility tolerance, a recorded exception to 0008 D8 (the spec wins where explicit), **not** a
+  spec minimum: `spec_min.rs` lowers `topo_resp` row 0 from 19 to 10, the override count goes from 26
+  to 27, and tests are tagged `intentional-difference:zero-local-interfaces`. The entry's comment says
+  it is a tolerance; D3's "lower only to the spec minimum" rule does not cover it.
 
 ## Acceptance criteria (Steps 1 and 2)
 

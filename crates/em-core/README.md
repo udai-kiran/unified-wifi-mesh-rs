@@ -146,9 +146,12 @@ multi-M2 vector fails with upstream's last-key-for-all decryption.
 - Topology Response fields the fake platform cannot supply (MLD and mapping
   policy) are empty; Device Information uses upstream's fixed 802.11ax media
   type and band mapping (`em_configuration.cpp:6786-6825`). BSS report flags are deterministic zeros where the upstream sender
-  leaves those fields unwritten (`em_configuration.cpp:1139-1155`). A response
-  with no local interfaces remains subject to `em-msg`'s upstream-derived
-  Device Information minimum (19 bytes including TLV header).
+  leaves those fields unwritten (`em_configuration.cpp:1139-1155`). A radio with
+  no BSS is listed as a local interface itself (its RUID, media type `0x0108`,
+  no media-specific octets), so the response has at least one interface whenever it lists a radio
+  (19 octets, IEEE 1905.1 Table 6-10; `intentional-difference:radio-interface-without-bss`,
+  0005 A2). `parse_response` also accepts a Device Information with no interface from
+  agents that send one (`em-msg`'s 10-octet tolerance, 0005 A2).
 - Lifecycle tests exercise accepted, rejected, timeout, renew, removal and stop
   paths and replacement. Safe Rust cannot inspect memory after it has been freed;
   the `em-crypto` secret tests check the `ZeroizeOnDrop` contracts separately.

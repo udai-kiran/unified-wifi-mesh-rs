@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | **Accepted** (2026-11-22, user), rev 8 after two rounds of pre-implementation review. Open choices 3 and 6 wait for the Stage 1 result; the 0012 D9 amendment is conditional on Phase C. Phase A in progress: D2 to D4 implemented in `em-db` (erratum E2, 2026-12-03) |
+| Status | **Accepted** (2026-11-22, user), rev 8 after two rounds of pre-implementation review. Open choices 3 and 6 wait for the Stage 1 result; the 0012 D9 amendment is conditional on Phase C. Phase A in progress: D2 to D4 implemented in `em-db` (erratum E2, 2026-12-03); D5 in `em-core`; D14 and D15 in `em-ctrl` (erratum E3) |
 | Date | 2026-11-22 |
 | Upstream | `rdkcentral/unified-wifi-mesh` @ `ba4180ba36748629f10c20babc4320dd69c9db4f` |
 | 1905 layer | `rdkcentral/ieee1905-rs` @ `a6443225db82f7e8aed1c29644d2ed0b947b4d6e` |
@@ -669,9 +669,42 @@ Until slice S7, a wired deployment needs an isolated management VLAN or MACsec (
      path and a typed problem and never a JSON value. The mode and regular-file checks use the metadata of the opened
      handle and apply only when the section is present (D1, D12). The legacy row-only loaders wrap the new ones, so an
      invalid section is fatal for them as well. `em-ctrl` does not apply the policy yet (Stage 3 briefs 3 and 4).
+- **E3 (2026-12-03, Stage 3 brief 3, `em-ctrl`).** D14 and D15 as implemented. D14/D15 leave these points open; the
+  implementation takes the following (I10 to I15, shown to the user 2026-12-03; I15 decided by the user):
+  1. **I10, the cap of 256.** "Approved and Rejected entries ... reach their cap of 256" is one cap on the two together,
+     as `em-db` already enforces at load. A new decision past it fails with no change; changing an existing decided
+     entry still works.
+  2. **I11, AutoRejected at the gate.** D14's diagram puts AutoRejected under "Otherwise", so its Tear Down is logged
+     "pending approval"; only an admin Rejected is logged "rejected".
+  3. **I12, every valid M1 is answered.** With the section present, an M1 that today is dropped or refused after the
+     parse and routing checks gets a Tear Down built from the M1 alone, with no model, node, link, deadline, chain,
+     retry or admission change: a sender with no peer model, a sender at the four-radio cap whose M1 names a new radio, and a non-admitted sender
+     whose M1 names another agent's radio (so a refused device cannot take a radio from an admitted one). Without the
+     section each keeps its S2 behaviour. Tag `intentional-difference:admission-gate` (upstream drops the M1,
+     `ba4180b:src/ctrl/em_ctrl.cpp:1254-1257`).
+  4. **I13, eviction order.** E1 item 4's "refused" includes the gate: a Pending or Rejected device's M1 does not move its
+     peer model to the back of the eviction order, even when it is answered. When every model belongs to an Approved
+     or Rejected device, a new Search is answered and no model is created.
+  5. **I14, what this brief leaves out.** The transition table returns `save`, `wake` and `warn_rotate`; the save is
+     only flagged (brief 7 writes the file) and the wake is not sent (brief 6). Until brief 7, AutoRejected entries
+     live in memory. Admitted devices still get the global list (`build_m2`) until brief 4.
+  6. **I15, refused devices synchronize (user decision B + C).** A refused device has zero BSSs. Its Topology
+     Response's Device Information then had zero local interfaces (10 octets), which IEEE 1905.1 Table 6-10 does not
+     allow (one interface is always present; audit row 314) and upstream's minimum of 19 rejects, so the controller
+     cancelled and sent a Renew every 40 s. 0005 amendment A2 records the fix: the port's agent lists a radio with
+     no BSS as an interface itself (B), and the controller tolerates the short TLV from agents that do not (C, a
+     compatibility tolerance, not a spec minimum).
+  7. **Limits of the guarantees.** "Every valid M1 is answered" has one exception until brief 4: an M1 for a radio of
+     the sender that is in `wsc_m2_sent` is still ignored (the S2 rule; D17's fresh-M1 rule replaces it). A stateless
+     Tear Down creates no controller state, so only a refused device whose radio goes through the normal flow (it has
+     a peer model, and names its own radio, or a new radio while under the radio cap) reaches `topo_synchronized`; the others
+     get the Tear Down and nothing else. The upstream drop cited for I12 is the no-model case; the cap and
+     other-agent cases are port rules (S2-06, `radio-cap-per-agent`).
 
 ## Revision history
 
+- Erratum E3 (2026-12-03): D14 and D15 as implemented in `em-ctrl` (Stage 3 brief 3); I10 to I15, I15 decided by the
+  user.
 - Erratum E2 (2026-12-03): D3 and D4 as implemented in `em-db` (Stage 3 brief 1); interpretations I1 to I9 accepted by
   the user.
 - Erratum E1 (2026-11-25): D18 as implemented in Stage 2.

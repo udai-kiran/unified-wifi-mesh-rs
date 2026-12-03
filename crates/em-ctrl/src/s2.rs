@@ -13,6 +13,7 @@ use em_msg::{CmduHeader, TlvIter, readers, validate};
 use em_orch::OrchRole;
 use em_types::{MacAddr, ProfileType, TlvType};
 
+use crate::admission::Gate;
 use crate::rules::RadioLink;
 use crate::{CtrlCore, EM_MAX_RADIO_PER_AGENT, Frame, M2Handoff, RenewEpisode};
 
@@ -50,14 +51,18 @@ impl<R: RandomSource> CtrlCore<R> {
     ///
     /// The M1 is checked in full before it changes anything (0014 D18 S2-03, S2-06).
     /// The order is: parse it; the routing RUID must equal the RUID of AP Radio Basic
-    /// Capabilities; the sender must have a peer model, also for a known radio; a new radio
-    /// or a move must leave the sender within [`EM_MAX_RADIO_PER_AGENT`] radios; the owner's
+    /// Capabilities; the sender must have a peer model to change any radio state, also for
+    /// a known radio; a new radio or a move must leave the sender within
+    /// [`EM_MAX_RADIO_PER_AGENT`] radios; the owner's
     /// M1 in `wsc_m2_sent` is ignored (nothing changes, model order included); the M2 is
     /// built and validated. A failed check or a failed build logs one line and returns with
     /// no change to any node, link, owner, mismatch flag, chain, deadline, retry counter, age
     /// or state, and does not refresh the sender's peer model in the eviction order. Only
     /// then does the radio change, and the M2 is handed over (the test-only hand-off failure
     /// comes after the changes).
+    /// With the admission gate on, a valid M1 gets a Tear Down without changing radio
+    /// state if the sender has no peer model, is at the radio cap for a new radio, or
+    /// is not admitted and requests another agent's radio (0014 D14).
     pub(crate) fn handle_wsc(&mut self, remote: MacAddr, cmdu: &[u8], now: Instant) {
         let radio = match CmduHeader::parse(cmdu) {
             Ok((_, area)) => readers::radio_id(area).ok().flatten(),
@@ -92,10 +97,25 @@ impl<R: RandomSource> CtrlCore<R> {
             );
             return;
         }
-        // Upstream drops an M1 from an agent without a data model, which a Search creates
-        // (`em_ctrl.cpp:1253-1257`). Here it also holds for a known radio (S2-06).
+        let gate = self
+            .admission
+            .as_ref()
+            .map(|admission| admission.gate(remote));
+        let gate_reason = gate.and_then(gate_tear_down_reason);
+        // intentional-difference:admission-gate: upstream drops an M1 from an agent without a data model
+        // (ba4180b:src/ctrl/em_ctrl.cpp:1254-1257); with em-rs:Config every valid M1 is answered (until
+        // brief 4, except one for the sender's radio in wsc_m2_sent), a non-admitted device only with
+        // Tear Down (0014 D14, E3 items 3 and 7).
         let Some(peer) = self.models.get(&remote) else {
-            tracing::warn!(radio = %radio, %remote, "M1 dropped: no peer model for this agent");
+            if gate.is_some() {
+                self.answer_tear_down_without_state(
+                    remote,
+                    &m1,
+                    gate_reason.unwrap_or("no peer model"),
+                );
+            } else {
+                tracing::warn!(radio = %radio, %remote, "M1 dropped: no peer model for this agent");
+            }
             return;
         };
         let profile = peer.profile;
@@ -104,12 +124,24 @@ impl<R: RandomSource> CtrlCore<R> {
         // Upstream defines `EM_MAX_RADIO_PER_AGENT` (`inc/em_base.h:90`) but does not
         // enforce it where it creates a radio node.
         if owner != Some(remote) && self.nodes.radios_of(remote).len() >= EM_MAX_RADIO_PER_AGENT {
-            tracing::warn!(
-                radio = %radio,
-                %remote,
-                max = EM_MAX_RADIO_PER_AGENT,
-                "M1 refused: the agent has the most radios allowed"
-            );
+            if gate.is_some() {
+                self.answer_tear_down_without_state(
+                    remote,
+                    &m1,
+                    "the agent has the most radios allowed",
+                );
+            } else {
+                tracing::warn!(
+                    radio = %radio,
+                    %remote,
+                    max = EM_MAX_RADIO_PER_AGENT,
+                    "M1 refused: the agent has the most radios allowed"
+                );
+            }
+            return;
+        }
+        if let Some(reason) = gate_reason.filter(|_| owner.is_some_and(|o| o != remote)) {
+            self.answer_tear_down_without_state(remote, &m1, reason);
             return;
         }
         if owner == Some(remote) && self.nodes.state(key) == Some(CtrlState::WscM2Sent) {
@@ -126,14 +158,14 @@ impl<R: RandomSource> CtrlCore<R> {
         // network rows, the message ID counter and the random source), so it is built and
         // validated before the radio changes. An M1 that cannot be answered, such as one
         // with no BSS capacity, then changes no node, link, chain, age or retry episode.
-        let Some(built) = self.build_m2_for(key, &m1) else {
+        let Some(built) = self.build_m2_for(&m1, gate) else {
             return;
         };
-        // The M1 passed every check and can be answered, so the sender is alive: a model that
-        // is heard from is evicted last (R3). A refused M1 does not count, or an agent at its
-        // radio cap could keep its model by sending M1s; neither does an M1 whose M2 cannot
-        // be built.
-        self.touch_model(remote);
+        // Only an accepted M1 with a built and validated M2 refreshes the model. A
+        // pending or rejected device's M1 is refused even when answered (0014 D14, E1).
+        if gate_reason.is_none() {
+            self.touch_model(remote);
+        }
         if owner.is_some_and(|current| current != remote) {
             self.move_radio(key, remote, profile, m1.band(), now);
         } else if owner.is_none() {
@@ -151,7 +183,7 @@ impl<R: RandomSource> CtrlCore<R> {
             node.state = CtrlState::WscM1Pending;
         }
         self.reset_agent_em_config_age(remote, now);
-        self.answer_m1(key, remote, built, now);
+        self.answer_m1(key, remote, built, gate_reason, now);
     }
 
     /// Gives every `em_config` stage of the agent's radios a new start time.
@@ -197,8 +229,7 @@ impl<R: RandomSource> CtrlCore<R> {
     /// Topology Query and Renew to the first owner's data model
     /// (`em_configuration.cpp:483,959`); here the owner, profile and band follow the M1, the
     /// old owner's `em_config` for the radio is removed, and the per-radio state restarts.
-    /// Any agent with a peer model can take a radio over until Stage 3 binds a radio to its
-    /// agent (accepted risk R4).
+    /// With the admission gate on, only an admitted agent can take a radio over (0014 D14).
     fn move_radio(
         &mut self,
         key: NodeKey,
@@ -233,35 +264,59 @@ impl<R: RandomSource> CtrlCore<R> {
 
     /// Builds M2 and validates it (profile 3), without touching any node. `None` after one
     /// warn line when it cannot be built or fails validation.
-    fn build_m2_for(&mut self, key: NodeKey, m1: &wsc::M1<'_>) -> Option<BuiltM2> {
+    fn build_m2_for(&mut self, m1: &wsc::M1<'_>, gate: Option<Gate>) -> Option<BuiltM2> {
         let identity = self.identity();
-        let rows = self.networks.views();
+        let rows = match gate {
+            Some(Gate::Pending | Gate::Rejected) => None,
+            None | Some(Gate::Admitted { .. }) => Some(self.networks.views()),
+        };
         // The build runs on the loop task: its time is the loop's stall for the DH key
         // generation, the shared secret, the KDF and the AES encryptions (0013 D9).
         let started = (self.measure_now)();
-        let built = wsc::build_m2(m1, &identity, &rows, &mut self.msg_ids, &mut self.random);
+        let built = if let Some(rows) = rows {
+            wsc::build_m2(m1, &identity, &rows, &mut self.msg_ids, &mut self.random)
+        } else {
+            wsc::build_tear_down_m2(m1, &identity, &mut self.msg_ids, &mut self.random)
+        };
         let build_us = (self.measure_now)()
             .saturating_duration_since(started)
             .as_micros();
-        let output = match built {
-            Ok(output) => output,
-            Err(error) => {
-                tracing::warn!(radio = %key.mac, %error, "M2 could not be built");
-                return None;
-            }
-        };
-        if let Err(error) = validate(&output.cmdu, ProfileType::MULTI_AP_PROFILE_3) {
-            tracing::warn!(radio = %key.mac, %error, "M2 failed validation, not sent");
-            return None;
-        }
+        let output = checked_m2(m1.radio(), built)?;
         Some(BuiltM2 { output, build_us })
+    }
+
+    /// Answers from M1 alone when admission is enabled and the radio flow is refused (0014 D14).
+    fn answer_tear_down_without_state(
+        &mut self,
+        remote: MacAddr,
+        m1: &wsc::M1<'_>,
+        reason: &'static str,
+    ) {
+        let radio = m1.radio();
+        let built =
+            wsc::build_tear_down_m2(m1, &self.identity(), &mut self.msg_ids, &mut self.random);
+        let Some(output) = checked_m2(radio, built) else {
+            return;
+        };
+        if !self.hand_off_m2(remote, output.cmdu) {
+            tracing::warn!(%radio, "M2 hand-off failed, no state change");
+            return;
+        }
+        tracing::info!(%radio, agent = %remote, reason, "M1 answered with Tear Down");
     }
 
     /// Hands the built M2 over; then, in upstream's order, removes the radio's previous
     /// `em_config`, enters `wsc_m2_sent` and submits `em_config`
     /// (`em_configuration.cpp:6262-6275`). A failed hand-off applies none of them; the
     /// changes `handle_wsc` made before it stay.
-    fn answer_m1(&mut self, key: NodeKey, remote: MacAddr, built: BuiltM2, now: Instant) {
+    fn answer_m1(
+        &mut self,
+        key: NodeKey,
+        remote: MacAddr,
+        built: BuiltM2,
+        gate_reason: Option<&'static str>,
+        now: Instant,
+    ) {
         let BuiltM2 { output, build_us } = built;
         let mid = CmduHeader::parse(&output.cmdu).map_or(0, |(header, _)| header.msg_id);
         let m2_count = count_wsc_tlvs(&output.cmdu);
@@ -271,6 +326,9 @@ impl<R: RandomSource> CtrlCore<R> {
             return;
         }
         tracing::info!(radio = %key.mac, mid, m2s = m2_count, build_us, "M2 sent");
+        if let Some(reason) = gate_reason {
+            tracing::info!(radio = %key.mac, agent = %remote, reason, "M1 answered with Tear Down");
+        }
         for effect in effects {
             self.apply_controller_effect(effect, now);
         }
@@ -533,6 +591,31 @@ impl<R: RandomSource> CtrlCore<R> {
             remote: link.agent_al,
             cmdu,
         });
+    }
+}
+
+/// Logs a failed M2 build or validation before any state changes.
+fn checked_m2(radio: MacAddr, built: Result<wsc::M2Output, wsc::Error>) -> Option<wsc::M2Output> {
+    let output = match built {
+        Ok(output) => output,
+        Err(error) => {
+            tracing::warn!(%radio, %error, "M2 could not be built");
+            return None;
+        }
+    };
+    if let Err(error) = validate(&output.cmdu, ProfileType::MULTI_AP_PROFILE_3) {
+        tracing::warn!(%radio, %error, "M2 failed validation, not sent");
+        return None;
+    }
+    Some(output)
+}
+
+/// Records the admission decision that caused a Tear Down (0014 D15).
+fn gate_tear_down_reason(gate: Gate) -> Option<&'static str> {
+    match gate {
+        Gate::Pending => Some("device pending approval"),
+        Gate::Rejected => Some("device rejected"),
+        Gate::Admitted { .. } => None,
     }
 }
 

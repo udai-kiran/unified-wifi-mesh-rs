@@ -1374,6 +1374,57 @@ fn replay_same_seed_gives_identical_output() {
     );
 }
 
+// intentional-difference:radio-interface-without-bss
+// Upstream lists one interface per BSS (`ba4180b:src/em/config/em_configuration.cpp:1171-1210`).
+#[test]
+fn a_radio_torn_down_by_m2_is_a_local_interface_in_the_topology_response() {
+    let mut harness = registered(vec![RadioSpec {
+        ruid: RADIO_5,
+        band: FreqBand::BAND_5_GHZ,
+    }]);
+    harness.run_for(SECOND);
+    harness.respond(FreqBand::BAND_5_GHZ);
+    let m1 = Vec::from(harness.m1_frames()[0].1.cmdu.as_slice());
+    let m1 = wsc::parse_m1(&m1).unwrap();
+    let identity = Identity {
+        uuid: [7; 16],
+        manufacturer: b"controller",
+        model: b"model",
+        serial: b"1",
+        primary_device_type: [0, 6, 0, 0x50, 0xf2, 4, 0, 1],
+    };
+    let m2 = wsc::build_tear_down_m2(
+        &m1,
+        &identity,
+        &mut harness.controller.ids,
+        &mut harness.controller.random,
+    )
+    .unwrap();
+    harness.deliver(&m2.cmdu);
+    harness.settle();
+    assert_eq!(harness.state(RADIO_5), AgentState::OneWifiBssconfigInd);
+
+    let response = harness
+        .query()
+        .expect("the platform confirmed the Tear Down");
+    let parsed = topology::parse_response(&response, &[], 3).unwrap();
+    let [interface] = parsed.device.interfaces.as_slice() else {
+        panic!("expected one local interface");
+    };
+    assert_eq!(interface.mac, RADIO_5);
+    assert_eq!(interface.media_type, em_types::MediaType::from(0x0108));
+    assert_eq!(interface.media_info, []);
+    assert_eq!(parsed.operational_bss.radios.len(), 1);
+    assert_eq!(parsed.operational_bss.radios[0].bsses, []);
+
+    let (_, area) = CmduHeader::parse(&response).unwrap();
+    let device = TlvIter::new(area)
+        .map(Result::unwrap)
+        .find(|tlv| tlv.tlv_type == TlvType::DEVICE_INFORMATION)
+        .unwrap();
+    assert_eq!(3 + device.value.len(), 19);
+}
+
 /// 0016 AC3: only the core's seed changes, and the agent's M1 changes with it, so the core
 /// draws its M1 randomness from the injected source.
 #[test]

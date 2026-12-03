@@ -45,6 +45,9 @@ pub struct CtrlConfig {
     pub data_path: PathBuf,
     /// The reset file's `NetworkSSIDList` (0013 D2).
     pub networks: Vec<Box<NetworkSsidInfo>>,
+    /// The reset file's `em-rs:Config` section, when present; it turns on the admission gate
+    /// (0014 D3, D14). `None` keeps today's behaviour.
+    pub policy: Option<em_db::Policy>,
     /// The test-only switch that drops the first M2's hand-off (0013 D10).
     pub drop_first_m2: bool,
 }
@@ -369,7 +372,10 @@ pub async fn run(config: CtrlConfig, stop: impl Future<Output = ()>) -> Result<(
         TransportConfig::new(config.control_path, config.data_path, Role::Controller);
     let mut io = TransportIo::new(&transport_config, application_events);
     let now = tokio::time::Instant::now().into_std();
-    let role = CtrlCore::new(config.networks, config.drop_first_m2);
+    let mut role = CtrlCore::new(config.networks, config.drop_first_m2);
+    if let Some(policy) = config.policy {
+        role = role.with_policy(policy);
+    }
     let mut app = CtrlApp::new(role, now);
 
     // Both futures run in this task. The stop future ends at the stop; the loop goes on until

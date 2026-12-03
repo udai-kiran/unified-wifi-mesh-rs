@@ -55,14 +55,18 @@ async fn main() -> ExitCode {
     // intentional-difference:reset-file-required
     // Upstream logs a missing file and continues with no SSIDs
     // (`dm_easy_mesh_ctrl.cpp:10855-10858`), after which it can onboard nothing (0013 D2).
-    let networks = match em_db::load_reset_file(&args.reset_file) {
-        Ok(networks) => networks,
+    let config = match em_db::load_config_file(&args.reset_file) {
+        Ok(config) => config,
         Err(error) => {
             tracing::error!(%error, "the reset file is required, em-ctrl cannot start");
             return ExitCode::FAILURE;
         }
     };
+    let em_db::ResetConfig {
+        networks, policy, ..
+    } = config;
     tracing::info!(rows = networks.len(), "reset file loaded");
+    tracing::info!(admission_gate = policy.is_some(), "admission gate");
     if args.drop_first_m2 {
         tracing::warn!("test switch --test-drop-first-m2 is on: the first M2 will not be sent");
     }
@@ -70,6 +74,7 @@ async fn main() -> ExitCode {
         control_path: args.control,
         data_path: args.data,
         networks,
+        policy,
         drop_first_m2: args.drop_first_m2,
     };
     match run(config, stop).await {

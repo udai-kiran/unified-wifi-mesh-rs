@@ -15,7 +15,7 @@ Synchronous, depends only on `em-types`, no `unsafe`, no clones.
 | `bodies` | `TlvBody`, `TlvBodyLenient`: the traits every typed TLV body implements; the seven IEEE 1905.1 identity and neighbor bodies in `bodies::ieee1905`; the six link metric and push button bodies in `bodies::linkmetric`; the fifteen autoconfiguration, search, topology, profile, WSC and operational BSS bodies in `bodies::autoconfig`; the fifteen capability bodies in `bodies::capability`; the ten channel selection and scan bodies in `bodies::channel`; the eleven CAC, anticipated channel, spatial reuse and spectrum inquiry bodies in `bodies::cac`; the fourteen metrics bodies in `bodies::metrics`; the twelve steering, association control, backhaul steering and code bodies in `bodies::steering`; the ten policy and QoS bodies in `bodies::policy`; the eleven BSS configuration and Wi-Fi 7 MLD bodies in `bodies::mld`; the thirteen DPP, security and encapsulation bodies in `bodies::security` | the typed TLV bodies, added in batches (note 0009) |
 | `tables` | The 70 validation tables as static data | the table functions `autoconfig_search` .. `i1905_ack` (`em_msg.cpp`) |
 | `validate` | `validate(cmdu, profile)` | `em_msg_t::validate` (`em_msg.cpp`) |
-| `spec_min` | Spec minimum lengths that replace upstream's stricter ones (26 rows) | - |
+| `spec_min` | Lower minimum lengths that replace upstream's: the spec minimum for 26 rows, and a compatibility tolerance for the Topology Response's Device Information (note 0005 A2) (27 rows) | - |
 | `body` | `Reader`, `Writer` for TLV bodies | hand-written readers and writers replace upstream's packed C structs copied into the frame (note 0008) |
 | `error` | `FramingError`, `BuildError`, `DecodeError`, `EncodeError`, `ReaderError` | - |
 

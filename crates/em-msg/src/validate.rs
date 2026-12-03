@@ -11,7 +11,9 @@
 //! - TLVs that are not in the table are accepted.
 //! - Only mandatory rows are length-checked, and only on the first TLV of
 //!   their type. The check is `3 + value.len() < min_len`, where `min_len` is
-//!   upstream's minimum or, for the 26 rows in [`crate::spec_min`], the spec's.
+//!   upstream's minimum or, for the 27 rows in [`crate::spec_min`], a lower
+//!   one: the spec's for 26 rows, and a compatibility tolerance for the
+//!   Topology Response's Device Information (note 0005 A2).
 //! - Optional rows are never a violation, whatever their length.
 //! - A message type with an empty table, or with no table, gets framing
 //!   checks only. So does AP-Autoconfiguration WSC without an M1 or M2
@@ -21,7 +23,9 @@
 //! its presence flags or error counter), errors are returned instead of
 //! printed, and no length is subtracted before it is checked. For 26 rows
 //! where upstream's minimum rejects TLVs the spec allows, the minimum is the
-//! spec's ([`crate::spec_min`], note 0008 D8). As decided in note 0012 D6,
+//! spec's ([`crate::spec_min`], note 0008 D8); for one more, Device Information
+//! in a Topology Response, a 10-octet TLV with no local interface is tolerated
+//! although the spec requires one (note 0005 A2). As decided in note 0012 D6,
 //! the Multi-AP Profile TLV is optional in AP-Autoconfiguration Search, and
 //! the Multi-AP Profile and 1905 Layer Security Capability TLVs are mandatory
 //! in AP-Autoconfiguration Response, at every profile. The underlying
@@ -846,8 +850,9 @@ mod tests {
 
     #[test]
     fn topology_response_too_short_device_information() {
+        // The tolerated minimum is 10 (no local interface, note 0005 A2; the spec requires 19); 9 is too short.
         let tlvs = vec![
-            z(TlvType::DEVICE_INFORMATION, 18),
+            z(TlvType::DEVICE_INFORMATION, 9),
             z(TlvType::AP_OPERATIONAL_BSS, 18),
         ];
         let result = check(MsgType::TOPOLOGY_RESPONSE, &tlvs, 1);
@@ -1383,18 +1388,35 @@ mod tests {
 
     #[test]
     fn unlisted_mandatory_row_keeps_upstream_minimum() {
-        // topo_resp row 0, DEVICE_INFORMATION, is not in spec_min: upstream's 19 applies.
-        let short = [z(TlvType::DEVICE_INFORMATION, 18)];
+        // autoconfig_search row 0, AL_MAC_ADDRESS, is not in spec_min: upstream's 9 applies.
+        let short = [z(TlvType::AL_MAC_ADDRESS, 8)];
         assert_eq!(
             kinds_for(
-                MsgType::TOPOLOGY_RESPONSE,
+                MsgType::AP_AUTOCONFIGURATION_SEARCH,
                 &short,
                 1,
-                TlvType::DEVICE_INFORMATION
+                TlvType::AL_MAC_ADDRESS
             ),
             vec![ViolationKind::TooShort]
         );
-        let at_minimum = [z(TlvType::DEVICE_INFORMATION, 19)];
+        let at_minimum = [z(TlvType::AL_MAC_ADDRESS, 9)];
+        assert_eq!(
+            kinds_for(
+                MsgType::AP_AUTOCONFIGURATION_SEARCH,
+                &at_minimum,
+                1,
+                TlvType::AL_MAC_ADDRESS
+            ),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn device_information_with_zero_interfaces_passes() {
+        // intentional-difference:zero-local-interfaces. 0014 D14: a device torn down by the
+        // admission gate has no BSS; an agent may then list no local interface, which IEEE
+        // 1905.1 Table 6-10 does not allow (one is required). Tolerated (0005 A2, decision C).
+        let at_minimum = [z(TlvType::DEVICE_INFORMATION, 10)];
         assert_eq!(
             kinds_for(
                 MsgType::TOPOLOGY_RESPONSE,
@@ -1403,6 +1425,16 @@ mod tests {
                 TlvType::DEVICE_INFORMATION
             ),
             Vec::new()
+        );
+        let short = [z(TlvType::DEVICE_INFORMATION, 9)];
+        assert_eq!(
+            kinds_for(
+                MsgType::TOPOLOGY_RESPONSE,
+                &short,
+                1,
+                TlvType::DEVICE_INFORMATION
+            ),
+            vec![ViolationKind::TooShort]
         );
     }
 }

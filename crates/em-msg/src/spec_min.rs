@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Spec minimum lengths that replace upstream's where upstream is stricter (note 0008 D8, 0005 D3).
+//! Lower minimum lengths that replace upstream's where upstream is stricter (note 0008 D8, 0005 D3).
 //!
 //! Upstream's tables in [`crate::tables`] are kept verbatim. For the rows listed
-//! here, validation uses the lower spec minimum instead, so a TLV the spec
-//! allows is not reported as too short.
+//! here, validation uses the lower minimum instead: the spec minimum for every
+//! row but one, so a TLV the spec allows is not reported as too short; for the
+//! Topology Response's Device Information, a compatibility tolerance below the
+//! spec minimum (note 0005 A2).
 //!
 //! Each zero case is either "explicit" (the spec text states that the empty
 //! case is allowed) or "inferred" (a count with no stated minimum is taken to
@@ -14,7 +16,8 @@ use em_types::TlvType;
 
 use crate::tables::{Row, Table};
 
-/// A spec minimum length for one mandatory row of an upstream table.
+/// A lower minimum length for one mandatory row of an upstream table: the spec minimum, or for
+/// one row a compatibility tolerance (note 0005 A2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpecMinLen {
     /// `Table::upstream_name` of the table.
@@ -25,13 +28,16 @@ pub struct SpecMinLen {
     pub tlv_type: TlvType,
     /// Minimum length upstream sets for the row. Must equal the row's `min_len`.
     pub upstream_min_len: u16,
-    /// Spec minimum length, counting the 3-byte TLV header.
+    /// Minimum length used instead, counting the 3-byte TLV header: the spec minimum, or for
+    /// one row a compatibility tolerance (note 0005 A2).
     pub min_len: u16,
-    /// Specification section the minimum comes from.
+    /// Specification section the row is defined in (for the tolerance, the section whose minimum
+    /// it goes below).
     pub spec_ref: &'static str,
 }
 
-/// The 26 rows where upstream's minimum is above the spec minimum.
+/// The 27 rows validated below upstream's minimum: 26 where upstream is above the spec minimum,
+/// and one compatibility tolerance (`topo_resp` Device Information, note 0005 A2).
 pub const SPEC_MIN_LENS: &[SpecMinLen] = &[
     // 3 + 1 (Num_Agent = 0). Inferred.
     SpecMinLen {
@@ -245,6 +251,19 @@ pub const SPEC_MIN_LENS: &[SpecMinLen] = &[
         min_len: 10,
         spec_ref: "EasyMesh §17.2.62",
     },
+    // 3 + 6 (AL MAC) + 1 (Number of local interfaces, k = 0). Not a spec minimum: IEEE 1905.1
+    // Table 6-10 requires one interface (19, audit row 314). A compatibility tolerance (0005 A2,
+    // user decision C) for agents that send zero interfaces when they have no BSS, for example after
+    // a Tear Down by the admission gate (0014 D14). Upstream's agent builds that form but its own
+    // validation stops it from sending it. intentional-difference:zero-local-interfaces
+    SpecMinLen {
+        table: "topo_resp",
+        row: 0,
+        tlv_type: TlvType::DEVICE_INFORMATION,
+        upstream_min_len: 19,
+        min_len: 10,
+        spec_ref: "IEEE 1905.1 §6.4.5, Table 6-10",
+    },
     // 3 + 1 (Num_Radio = 0). Inferred.
     SpecMinLen {
         table: "topo_resp",
@@ -276,7 +295,7 @@ pub const SPEC_MIN_LENS: &[SpecMinLen] = &[
 
 /// The minimum length to check for row `index` of `table`.
 ///
-/// The spec minimum from [`SPEC_MIN_LENS`] if the row is listed there, else
+/// The lower minimum from [`SPEC_MIN_LENS`] if the row is listed there, else
 /// upstream's `row.min_len`. `row` must be `table.rows[index]`. The result is
 /// never above `row.min_len` (lower only).
 #[must_use]
@@ -303,16 +322,16 @@ mod tests {
     }
 
     /// Removing an entry silently restores upstream's stricter minimum, so the
-    /// count is pinned (note 0005 A1: 26 rows).
+    /// count is pinned (note 0005 A1, A2: 27 rows).
     #[test]
-    fn the_list_has_26_entries() {
-        assert_eq!(SPEC_MIN_LENS.len(), 26);
+    fn the_list_has_27_entries() {
+        assert_eq!(SPEC_MIN_LENS.len(), 27);
     }
 
-    /// The spec minimums, written out independently of the entries above so
-    /// that a changed value fails here (arithmetic in note 0005 D3 data and
+    /// The minimums (26 spec minimums and the 0005 A2 tolerance), written out
+    /// independently of the entries above so that a changed value fails here (arithmetic in note 0005 D3 data and
     /// docs/tlv-spec-audit.md).
-    const EXPECTED: [(&str, usize, u16); 26] = [
+    const EXPECTED: [(&str, usize, u16); 27] = [
         ("agent_list", 0, 4),
         ("anticipated_channel_pref", 0, 4),
         ("anticipated_channel_usage_rprt", 0, 12),
@@ -336,6 +355,7 @@ mod tests {
         ("op_channel_rprt", 0, 11),
         ("sta_link_metrics_rsp", 0, 10),
         ("sta_link_metrics_rsp", 2, 10),
+        ("topo_resp", 0, 10),
         ("topo_resp", 1, 4),
         ("topo_resp", 5, 4),
         ("unassoc_sta_link_metrics_query", 0, 5),
@@ -456,9 +476,12 @@ mod tests {
     #[test]
     fn min_len_uses_the_override_only_for_listed_rows() {
         let topo = upstream_table("topo_resp");
+        // Row 0 is listed (DEVICE_INFORMATION, 19 -> 10).
+        assert_eq!(min_len(topo, 0, &topo.rows[0]), 10);
         // Row 1 is listed (AP_OPERATIONAL_BSS, 18 -> 4).
         assert_eq!(min_len(topo, 1, &topo.rows[1]), 4);
-        // Row 0 (DEVICE_INFORMATION) is not listed and keeps upstream's 19.
-        assert_eq!(min_len(topo, 0, &topo.rows[0]), 19);
+        // Topology Discovery row 0 (AL_MAC_ADDRESS) keeps upstream's 9.
+        let discovery = upstream_table("topo_disc");
+        assert_eq!(min_len(discovery, 0, &discovery.rows[0]), 9);
     }
 }
