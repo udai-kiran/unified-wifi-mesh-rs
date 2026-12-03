@@ -59,6 +59,24 @@ borrowed view avoids another dependency and does not copy passphrases. Apply
 `M2Output::post_handoff_effects` only after the M2 is successfully handed to
 transport, in the returned order.
 
+Three M2 builders share one encoder ([0014](../../docs/0014-init-config-and-al-mac.md) D5):
+
+- `build_m2` keeps upstream's haul-order rule for a `Reset.json` without `em-rs:Config`: for each
+  haul index below `min(max_bss, 5)` it takes the first matching row
+  (`em_configuration.cpp:4205-4221`). A test pins this with rows out of haul order and a capped
+  `max_bss`.
+- `build_m2_in_list_order` takes a device profile's rows for the M1's band and sends the first
+  `max_bss` that are enabled, list the band and have an effective authentication the M1 allows, in
+  list order, each with its own haul (`intentional-difference:per-device-m2-selection`). It logs
+  each skipped or cut row by SSID. A hotspot row is sent even with `max_bss = 1`, which the
+  haul-order rule would drop. Rows are expected from a validated em-db profile; the builder checks
+  only that each has one haul.
+- `build_tear_down_m2` sends the single Tear Down M2 for a device the admission gate does not admit,
+  without the "no fronthaul M2 carries PSK" warning, so the caller logs the admission reason (D15).
+
+`M2Output::sent_rows` lists the indexes of the rows sent, in TLV order (empty for Tear Down), so
+the controller can record the SSIDs it actually sent (D6).
+
 `topology::build_query`, `topology::build_response`, `topology::handle_query`
 and `topology::parse_response` cover the S2 topology messages. The Query gate
 uses one state for each supplied radio, in the same order. The response includes
