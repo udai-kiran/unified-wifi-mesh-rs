@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | **Accepted** (2026-11-22, user), rev 8 after two rounds of pre-implementation review. Open choices 3 and 6 wait for the Stage 1 result; the 0012 D9 amendment is conditional on Phase C. Not implemented |
+| Status | **Accepted** (2026-11-22, user), rev 8 after two rounds of pre-implementation review. Open choices 3 and 6 wait for the Stage 1 result; the 0012 D9 amendment is conditional on Phase C. Phase A in progress: D2 to D4 implemented in `em-db` (erratum E2, 2026-12-03) |
 | Date | 2026-11-22 |
 | Upstream | `rdkcentral/unified-wifi-mesh` @ `ba4180ba36748629f10c20babc4320dd69c9db4f` |
 | 1905 layer | `rdkcentral/ieee1905-rs` @ `a6443225db82f7e8aed1c29644d2ed0b947b4d6e` |
@@ -646,9 +646,34 @@ Until slice S7, a wired deployment needs an isolated management VLAN or MACsec (
   5. **Cites.** D18's file:line cites were taken at `78a5c83`, before note 0016 moved the roles onto the event loop,
      and no longer match the code. The current places are named in the crate READMEs and the `intentional-difference`
      tags.
+- **E2 (2026-12-03, Stage 3 brief 1, `em-db`).** D3 and D4 as implemented. D3/D4 leave these points open; the
+  implementation takes the following, **accepted by the user (2026-12-03)**:
+  1. **I1, PSK.** A row counts as PSK when its effective authentication has the WPA2-PSK bit (`WPA2 Personal` or
+     `WPA3 Transition`), on 2.4 or 5 GHz, and its haul is not `Backhaul`. This is the same test as em-core's
+     `no fronthaul M2 carries PSK` warning, which treats every non-backhaul BSS as fronthaul.
+  2. **I2, required members.** `version` and `device_profiles` are required; `devices`, `admission` and `base_mac` are
+     optional, and every `admission` field defaults as D3 says.
+  3. **I3.** `auto_rejected_capacity` is 1 to 256 (D3 gives only the upper bound).
+  4. **I4.** Profile names are 1 to 32 characters from `[A-Za-z0-9_.-]`, because D16's admin protocol is
+     whitespace-separated.
+  5. **I5.** A device `name` is at most 64 octets with no control characters.
+  6. **I6.** Any top-level member equal to `em-rs:Config` ignoring ASCII case, other than a single exact-case member,
+     fails the load, including a lone case variant. This applies to the legacy loaders too.
+  7. **I7.** The 64 KiB bound and the 4031-octet limit count the whole file, an initial BOM included.
+  8. **I8.** `admission.admin_group`, when given, matches `[a-z_][a-z0-9_-]{0,31}`. This is a project restriction
+     (a conservative portable form), not a system rule: valid system groups such as `Mesh.Admin` are rejected.
+  9. **I9, passphrase format.** A non-empty passphrase on a referenced row is format-checked for every authentication,
+     `Open` and `Enhanced Open` included, because the M2 builder refuses a key over 64 octets (`wsc.rs:613`). An empty
+     passphrase is an error only when the effective authentication needs one, as D4 says.
+  10. **Mechanics.** The section is decoded by hand from raw JSON (not with `serde` derives), so every error carries a
+     path and a typed problem and never a JSON value. The mode and regular-file checks use the metadata of the opened
+     handle and apply only when the section is present (D1, D12). The legacy row-only loaders wrap the new ones, so an
+     invalid section is fatal for them as well. `em-ctrl` does not apply the policy yet (Stage 3 briefs 3 and 4).
 
 ## Revision history
 
+- Erratum E2 (2026-12-03): D3 and D4 as implemented in `em-db` (Stage 3 brief 1); interpretations I1 to I9 accepted by
+  the user.
 - Erratum E1 (2026-11-25): D18 as implemented in Stage 2.
 - Accepted by the user (2026-11-22). Amendment pointers added to 0013 D2, D4, D6, D7; 0010 D1; 0002 D2.
 - rev 8 (2026-11-22, round 2 of the pre-implementation review: plan reviewer 10 findings, Codex 17, none critical; this is the last review
