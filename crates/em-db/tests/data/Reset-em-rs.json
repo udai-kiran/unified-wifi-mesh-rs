@@ -1,0 +1,33 @@
+{
+  "em-rs:Config": {
+    "version": 1,
+    "base_mac": { "strategy": "json_file", "mac": "d8:3a:dd:a2:05:5c" },
+    "device_profiles": {
+      "default": { "bands": { "2.4": ["Home", "Backhaul"], "5": ["Home", "Guest", "Backhaul"] } },
+      "garage":  { "bands": { "2.4": ["Guest"] } }
+    },
+    "devices": {
+      "02:42:c0:a8:65:02": { "name": "garage-ap", "state": "approved", "device_profile": "garage" },
+      "02:42:c0:a8:65:09": { "name": "old-ap", "state": "rejected" },
+      "02:42:c0:a8:65:0a": { "state": "auto_rejected" }
+    },
+    "admission": {
+      "discovery_timeout_secs": 86400,
+      "auto_rejected_capacity": 64,
+      "shared_with_upstream": true,
+      "admin_uid": 1000,
+      "vendor_manifests": []
+    }
+  },
+  "wfa-dataelements:Reset": {
+    "Interfaces": {},
+    "NetworkSSIDList": [
+      { "SSID": "Home", "PassPhrase": "change-me-home", "Band": ["2.4", "5"], "Enable": true,
+        "HaulType": ["Fronthaul"], "AuthType": "WPA2 Personal" },
+      { "SSID": "Guest", "PassPhrase": "change-me-guest", "Band": ["2.4", "5"], "Enable": true,
+        "HaulType": ["Hotspot"], "AuthType": "WPA2 Personal" },
+      { "SSID": "Backhaul", "PassPhrase": "change-me-backhaul", "Band": ["2.4", "5"], "Enable": true,
+        "HaulType": ["Backhaul"], "AuthType": "WPA3 Personal" }
+    ]
+  }
+}

@@ -55,6 +55,85 @@ Deliberate differences are tested using the corresponding `intentional-differenc
   and VLAN IDs other than integers in `0..=65535` are errors. Upstream uses C strings, cJSON
   coercions, unchecked `sscanf`, and a numeric cast instead (`src/dm/dm_network_ssid.cpp:45-106`,
   `src/dm/dm_easy_mesh.cpp:2070-2080`).
+- `reset-file-size` limits the input size. Upstream reads through EOF (`em_cmd_exec.cpp:54-76`).
+- `reset-file-port-section` loads the optional `em-rs:Config` section (0014 D2).
+  Upstream reads only `wfa-dataelements:Reset` (`dm_easy_mesh.cpp:862-864,894-958`).
+- `reset-config-key` rejects duplicate or case-variant section keys (0014 D2). Upstream ignores
+  `em-rs:Config` and uses cJSON's case-insensitive first match for its own members
+  (`dm_easy_mesh.cpp:862-864,894-958`).
+- `reset-file-mode` requires `mode & 0o077 == 0` when the section is present (0014 D4).
+  Upstream opens the file with `fopen` without checking its mode (`em_cmd_exec.cpp:54-76`).
+- `reset-section-strict-rows` requires exact haul and authentication names on referenced rows
+  (0014 D4). Upstream matches haul names by prefix and defaults unknown authentication names to
+  WPA3 Personal (`dm_network_ssid.cpp:253-269`, `em_configuration.cpp:6018-6025`).
+- `psk-fronthaul-required` requires at least one profile with an enabled PSK fronthaul on 2.4 or
+  5 GHz (0014 D4).
+  Upstream builds M2s by haul and band without this requirement (`em_configuration.cpp:2896-3166,4205-4227`).
 
 The exact upstream fixture is in `tests/data/Reset.json`; its source and pin are recorded in
 `tests/reset.rs`. No fixture credentials are included in loader error messages.
+
+## The `em-rs:Config` section (0014 Phase A)
+
+`load_config_file(path)` and `load_config_str(json)` return a `ResetConfig` with the SSID rows in
+file order in `networks` and the optional decoded `policy`. `source()` returns the original bytes,
+including any BOM. `section_span()` gives the byte range of the policy value in those bytes for
+the splice save in 0014 D16. The legacy loaders return only the rows and still reject invalid
+policy sections. `em-ctrl` does not apply the policy yet. That is part of the later Stage 3 briefs.
+
+Both loaders enforce a 64 KiB bound before parsing. When the section sets
+`admission.shared_with_upstream` to true or leaves it at its default of true, the bound is 4031
+octets. The upstream command reads into a buffer 64 octets into a 4096-octet stack buffer and
+needs one octet for the terminating NUL (`em_cmd_exec.cpp:54-76`, `em_base.h:421`,
+`em_cli.cpp:43-52`). With a section present, the path loader requires an opened regular file
+with no group or other permission bits (`mode & 0o077 == 0`, for example `chmod 600`). The string
+loader cannot check the file type or mode. Sectionless files retain the existing file handling
+and use the 64 KiB bound.
+
+The top-level key must match `em-rs:Config` exactly. A second exact key or any ASCII case variant
+is an ambiguity error. All D4 validation failures are fatal.
+
+- The section requires version 1. Every schema object in the section rejects duplicate and
+  unknown keys. The loader preserves `base_mac` verbatim as opaque JSON. Its contents,
+  including duplicate keys, are checked only when running `--resolve-al-mac` (0014 D3).
+- Profiles use band keys `2.4`, `5`, and `6`. Each SSID reference must resolve to one row with
+  exactly one canonical haul type and the specified band. Each band list may use a row and
+  a haul type only once. Canonical hauls are `Fronthaul`, `Backhaul`, `IoT`, `Configurator`, and
+  `Hotspot`.
+- Referenced rows use `Open`, `Enhanced Open`, `WPA2 Personal`, `WPA3 Personal`, or
+  `WPA3 Transition` exactly. Effective authentication requires a passphrase except for Open
+  and Enhanced Open. On 6 GHz, Open, WPA2 Personal, and WPA3 Transition use SAE and require a
+  passphrase (`wsc.rs:719-735`). Every non-empty passphrase must be 8 to 63 printable ASCII
+  octets (`0x20..=0x7E`) or exactly 64 ASCII hexadecimal digits. Across all profiles there
+  must be at least one enabled PSK fronthaul row on 2.4 or 5 GHz. Policy errors identify the
+  failure path without echoing passphrases.
+- Device keys must resolve to distinct nonzero unicast AL MACs. Approved devices require an
+  existing profile. Rejected and auto-rejected devices may omit the name and must omit the profile.
+  Up to 256 approved and rejected devices combined are accepted, with a separate configured
+  limit for auto-rejected devices.
+- Admission settings require a discovery timeout from 60 to 2,592,000 seconds, a boolean
+  `shared_with_upstream`, a 32-bit unsigned `admin_uid`, and an `admin_group` matching
+  `[a-z_][a-z0-9_-]{0,31}` when those fields are supplied. `vendor_manifests` must be empty
+  if supplied.
+
+### Interpretations (0014 erratum E2, accepted by the user 2026-12-03)
+
+| ID | Interpretation |
+| --- | --- |
+| I1 | PSK means effective authentication with the WPA2-PSK bit (`WPA2 Personal` or `WPA3 Transition`) on a non-backhaul row on 2.4 or 5 GHz, as in em-core's `no fronthaul M2 carries PSK` check. |
+| I2 | `version` and `device_profiles` are required. `devices`, `admission`, and `base_mac` are optional. |
+| I3 | `auto_rejected_capacity` ranges from 1 to 256. |
+| I4 | Profile names contain 1 to 32 characters from `[A-Za-z0-9_.-]`. |
+| I5 | A device `name` has at most 64 octets and contains no control characters. |
+| I6 | The only accepted spelling is one exact top-level `em-rs:Config` member. Any additional match or ASCII case variant is a load error. |
+| I7 | Both size limits count the whole file, including the BOM. |
+| I8 | `admin_group`, when given, must match `[a-z_][a-z0-9_-]{0,31}`. This is a project restriction (a conservative portable form); system group names outside it, such as `Mesh.Admin`, are rejected. |
+| I9 | A non-empty passphrase on a referenced row is format-checked for every authentication, `Open` and `Enhanced Open` included, because the M2 builder refuses a key over 64 octets (`wsc.rs:613`). An empty one is an error only when the effective authentication needs a passphrase. |
+
+### Open points
+
+- The path loader still opens and reads FIFOs. A FIFO with no writer or with a writer that
+  stays open can block startup. The regular-file check runs after the read, and sectionless
+  files retain their existing behavior (0014 D1/D12).
+- The tests here check the D3 fixture with the Rust reader only. The upstream reader check is
+  part of the Phase A Docker checks (Stage 3 brief 8, D11).

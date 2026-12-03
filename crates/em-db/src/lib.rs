@@ -8,7 +8,9 @@
 
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
+use std::ops::Range;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use em_dm::model::network::MAX_NET_SSIDS;
@@ -16,14 +18,34 @@ use em_dm::{
     BoundedVec, CStrBytes, HaulType, MacAddr, NetId, NetworkSsidInfo, Secret, StringError,
 };
 use serde::Deserialize;
-use serde::de::{DeserializeOwned, MapAccess, Visitor};
+use serde::de::{MapAccess, Visitor};
 use serde_json::value::RawValue;
+
+mod policy;
+
+pub use policy::{
+    Admission, Band, DeviceEntry, DeviceProfile, DeviceState, Policy, PolicyError, PolicyProblem,
+};
+
+/// Maximum reset-file size in octets, including any initial UTF-8 BOM (0014 D4).
+pub const MAX_RESET_FILE_LEN: usize = 65_536;
+
+/// Maximum size of a sectioned reset file shared with upstream (0014 D2).
+///
+/// Upstream reads into a buffer that starts 64 octets into a 4096-octet stack buffer,
+/// leaving 4031 octets for file contents and one for the terminating NUL
+/// (`em_cmd_exec.cpp:54-76`, `em_base.h:421`, `em_cli.cpp:43-52`).
+pub const MAX_SHARED_RESET_FILE_LEN: usize = 4031;
+
+const CONFIG_KEY: &str = "em-rs:Config";
 
 /// Why a reset-file field cannot be represented or has an invalid shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FieldProblem {
     /// A required field is absent.
     Missing,
+    /// An exact member is duplicated or a case variant is present.
+    Ambiguous,
     /// A field has a different JSON type from the one shown here.
     WrongType {
         /// The expected JSON type.
@@ -50,6 +72,7 @@ impl fmt::Display for FieldProblem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Missing => f.write_str("missing required field"),
+            Self::Ambiguous => f.write_str("duplicate or case-variant member"),
             Self::WrongType { expected } => write!(f, "expected {expected}"),
             Self::Empty => f.write_str("must not be empty"),
             Self::TooMany { actual, capacity } => {
@@ -81,6 +104,25 @@ pub enum ResetError {
         /// The underlying operating-system or UTF-8 error.
         source: io::Error,
     },
+    /// The reset file exceeds the size limit.
+    TooLarge {
+        /// Maximum size in octets.
+        limit: usize,
+    },
+    /// A reset file with a policy is not a regular file.
+    NotRegularFile {
+        /// Path that was requested.
+        path: PathBuf,
+    },
+    /// A reset file with a policy grants permissions to its group or others.
+    InsecureMode {
+        /// Path that was requested.
+        path: PathBuf,
+        /// File mode reported by the operating system.
+        mode: u32,
+    },
+    /// The configuration policy failed validation.
+    Policy(PolicyError),
     /// The input is not valid JSON.
     Json(serde_json::Error),
     /// A field has an invalid value or does not fit the model.
@@ -103,6 +145,17 @@ impl fmt::Display for ResetError {
             Self::ReadFile { path, source } => {
                 write!(f, "cannot read reset file {}: {source}", path.display())
             }
+            Self::TooLarge { limit } => write!(f, "reset file exceeds {limit} octets"),
+            Self::NotRegularFile { path } => {
+                write!(f, "reset file {} must be a regular file", path.display())
+            }
+            Self::InsecureMode { path, mode } => write!(
+                f,
+                "reset file {} has mode {:04o}. Remove group and other permissions (e.g. chmod 600)",
+                path.display(),
+                mode & 0o7777
+            ),
+            Self::Policy(error) => write!(f, "{error}"),
             Self::Json(source) => write!(f, "invalid reset JSON: {source}"),
             Self::Field {
                 row,
@@ -125,7 +178,52 @@ impl std::error::Error for ResetError {
             Self::MissingFile { source, .. } | Self::ReadFile { source, .. } => Some(source),
             Self::Json(source) => Some(source),
             Self::Field { problem, .. } => Some(problem),
+            Self::Policy(error) => Some(error),
+            Self::TooLarge { .. } | Self::NotRegularFile { .. } | Self::InsecureMode { .. } => None,
         }
+    }
+}
+
+/// A loaded reset file with its SSID rows, optional policy, and original bytes.
+pub struct ResetConfig {
+    /// The `NetworkSSIDList` rows in file order.
+    pub networks: Vec<Box<NetworkSsidInfo>>,
+    /// The decoded `em-rs:Config` section, when the file has one (0014 D3).
+    pub policy: Option<Policy>,
+    source: Vec<u8>,
+    section_span: Option<Range<usize>>,
+    #[cfg(test)]
+    exact_hauls: Vec<Option<HaulType>>,
+}
+
+impl ResetConfig {
+    /// Return the exact input bytes, including any initial UTF-8 BOM.
+    #[must_use]
+    pub fn source(&self) -> &[u8] {
+        &self.source
+    }
+
+    /// Return the range of the `em-rs:Config` JSON value in [`Self::source`].
+    #[must_use]
+    pub fn section_span(&self) -> Option<Range<usize>> {
+        self.section_span.as_ref().map(|span| span.start..span.end)
+    }
+
+    /// Return each row's haul type when that row has exactly one canonical haul name.
+    #[cfg(test)]
+    pub(crate) fn exact_hauls(&self) -> &[Option<HaulType>] {
+        &self.exact_hauls
+    }
+}
+
+impl fmt::Debug for ResetConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResetConfig")
+            .field("networks", &self.networks)
+            .field("policy", &self.policy)
+            .field("section_span", &self.section_span)
+            .field("source_len", &self.source.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -133,11 +231,34 @@ impl std::error::Error for ResetError {
 ///
 /// # Errors
 ///
-/// Returns [`ResetError`] for a missing or unreadable file, invalid JSON, an invalid field or
-/// a value that exceeds an `em-dm` bound.
+/// Returns [`ResetError`] for the same failures as [`load_config_file`], including an invalid
+/// `em-rs:Config` section.
 pub fn load_reset_file(path: impl AsRef<Path>) -> Result<Vec<Box<NetworkSsidInfo>>, ResetError> {
+    Ok(load_config_file(path)?.networks)
+}
+
+/// Decode reset JSON and return its SSID rows in file order.
+///
+/// # Errors
+///
+/// Returns [`ResetError`] for the same failures as [`load_config_str`], including an invalid
+/// `em-rs:Config` section.
+pub fn load_reset_str(input: &str) -> Result<Vec<Box<NetworkSsidInfo>>, ResetError> {
+    Ok(load_config_str(input)?.networks)
+}
+
+/// Read the SSID rows and decode the optional `em-rs:Config` section in a reset file.
+///
+/// A file with the section must be a regular file with no group or other permissions.
+///
+/// # Errors
+///
+/// Returns [`ResetError`] for a missing, unreadable, oversized or non-UTF-8 file, invalid
+/// JSON, an invalid field or policy, a value that exceeds an `em-dm` bound, or a
+/// sectioned file with an invalid type or mode.
+pub fn load_config_file(path: impl AsRef<Path>) -> Result<ResetConfig, ResetError> {
     let path = path.as_ref();
-    let input = fs::read_to_string(path).map_err(|source| {
+    let read_error = |source: io::Error| {
         if source.kind() == io::ErrorKind::NotFound {
             ResetError::MissingFile {
                 path: path.to_path_buf(),
@@ -149,38 +270,171 @@ pub fn load_reset_file(path: impl AsRef<Path>) -> Result<Vec<Box<NetworkSsidInfo
                 source,
             }
         }
+    };
+    let file = fs::File::open(path).map_err(read_error)?;
+    let mut bytes = Vec::new();
+    // intentional-difference:reset-file-size: upstream reads through EOF (em_cmd_exec.cpp:54-76).
+    (&file)
+        .take(MAX_RESET_FILE_LEN as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(read_error)?;
+    check_file_len(bytes.len())?;
+    let input = String::from_utf8(bytes).map_err(|_| {
+        read_error(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        ))
     })?;
-    load_reset_str(&input)
+    let config = decode_config(input)?;
+    if config.policy.is_some() {
+        // Check type and mode on the same handle used to read the sectioned file.
+        let metadata = file.metadata().map_err(read_error)?;
+        if !metadata.is_file() {
+            return Err(ResetError::NotRegularFile {
+                path: path.to_path_buf(),
+            });
+        }
+        let mode = metadata.permissions().mode();
+        if mode & 0o077 != 0 {
+            return Err(ResetError::InsecureMode {
+                path: path.to_path_buf(),
+                mode,
+            });
+        }
+    }
+    Ok(config)
 }
 
-/// Decode reset JSON and return its SSID rows in file order.
+/// Decode the SSID rows and the optional `em-rs:Config` section in reset JSON.
+///
+/// The string loader has no file handle and cannot check the file type or mode.
 ///
 /// # Errors
 ///
-/// Returns [`ResetError`] for invalid JSON, an invalid field or a value that exceeds an
-/// `em-dm` bound.
-pub fn load_reset_str(input: &str) -> Result<Vec<Box<NetworkSsidInfo>>, ResetError> {
+/// Returns [`ResetError`] for oversized input, invalid JSON, an invalid field or policy, or a
+/// value that exceeds an `em-dm` bound.
+pub fn load_config_str(input: &str) -> Result<ResetConfig, ResetError> {
+    decode_config(input)
+}
+
+fn check_file_len(len: usize) -> Result<(), ResetError> {
+    if len > MAX_RESET_FILE_LEN {
+        return Err(ResetError::TooLarge {
+            limit: MAX_RESET_FILE_LEN,
+        });
+    }
+    Ok(())
+}
+
+struct Framed {
+    #[allow(clippy::vec_box)]
+    networks: Vec<Box<NetworkSsidInfo>>,
+    exact_hauls: Vec<Option<HaulType>>,
+    section_span: Option<Range<usize>>,
+}
+
+fn frame(original: &str) -> Result<Framed, ResetError> {
+    check_file_len(original.len())?;
     // Validate the entire document before checking its shape. Otherwise a wrong-shaped prefix
     // such as `[` can mask malformed JSON as an object type error.
     // cJSON_Parse accepts an initial UTF-8 BOM (dm_easy_mesh.cpp:903-904).
-    let input = input.strip_prefix('\u{feff}').unwrap_or(input);
-    let json: Box<RawValue> = serde_json::from_str(input).map_err(ResetError::Json)?;
-    let root: JsonObject = parse(&json, "$", None, "an object")?;
+    let parsed_input = original.strip_prefix('\u{feff}').unwrap_or(original);
+    let json: &RawValue = serde_json::from_str(parsed_input).map_err(ResetError::Json)?;
+    let root: JsonObject<'_> = parse(json, "$", None, "an object")?;
+    let section_span = config_section(&root)?.map(|value| {
+        let raw = value.get();
+        let offset = raw.as_ptr().addr() - parsed_input.as_ptr().addr();
+        let start = offset + (original.len() - parsed_input.len());
+        let end = start + raw.len();
+        debug_assert!(&original.as_bytes()[start..end] == raw.as_bytes());
+        start..end
+    });
 
     // decode_config_reset selects this object and its NetworkSSIDList (dm_easy_mesh.cpp:862-864,
     // 894-912, 951-973). The network record is not applied (dm_easy_mesh_ctrl.cpp:10861-10867).
     let reset = required(&root, "wfa-dataelements:Reset", None)?;
-    let network: JsonObject = parse(reset, "wfa-dataelements:Reset", None, "an object")?;
+    let network: JsonObject<'_> = parse(reset, "wfa-dataelements:Reset", None, "an object")?;
     let list = required(&network, "NetworkSSIDList", None)?;
-    let rows: Vec<Box<RawValue>> = parse(list, "NetworkSSIDList", None, "an array")?;
+    let rows: Vec<&RawValue> = parse(list, "NetworkSSIDList", None, "an array")?;
     if rows.is_empty() {
         return Err(invalid(None, "NetworkSSIDList", FieldProblem::Empty));
     }
     check_capacity(rows.len(), MAX_NET_SSIDS, "NetworkSSIDList", None)?;
-    rows.iter()
+    let (networks, exact_hauls): (Vec<_>, Vec<_>) = rows
+        .into_iter()
         .enumerate()
         .map(|(index, row)| decode_row(row, index))
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .unzip();
+    Ok(Framed {
+        networks,
+        exact_hauls,
+        section_span,
+    })
+}
+
+fn decode_config(input: impl AsRef<str> + Into<Vec<u8>>) -> Result<ResetConfig, ResetError> {
+    let original = input.as_ref();
+    let Framed {
+        networks,
+        exact_hauls,
+        section_span,
+    } = frame(original)?;
+    let policy = section_span
+        .as_ref()
+        .map(|span| policy::decode_policy(&original[span.start..span.end], &networks, &exact_hauls))
+        .transpose()
+        .map_err(ResetError::Policy)?;
+    if policy
+        .as_ref()
+        .is_some_and(|policy| policy.admission.shared_with_upstream)
+        && original.len() > MAX_SHARED_RESET_FILE_LEN
+    {
+        return Err(ResetError::TooLarge {
+            limit: MAX_SHARED_RESET_FILE_LEN,
+        });
+    }
+    Ok(ResetConfig {
+        networks,
+        policy,
+        source: input.into(),
+        section_span,
+        #[cfg(test)]
+        exact_hauls,
+    })
+}
+
+/// Frames reset JSON without decoding the `em-rs:Config` section, for the policy unit tests.
+#[cfg(test)]
+pub(crate) fn frame_config_str(input: &str) -> Result<ResetConfig, ResetError> {
+    let Framed {
+        networks,
+        exact_hauls,
+        section_span,
+    } = frame(input)?;
+    Ok(ResetConfig {
+        networks,
+        policy: None,
+        source: input.into(),
+        section_span,
+        exact_hauls,
+    })
+}
+
+fn config_section<'a>(root: &JsonObject<'a>) -> Result<Option<&'a RawValue>, ResetError> {
+    // intentional-difference:reset-config-key: upstream ignores em-rs:Config entirely, but looks
+    // up its own members with cJSON's case-insensitive first match (dm_easy_mesh.cpp:862-864,894-958),
+    // so 0014 D2 rejects a duplicate or case-variant section key rather than picking one.
+    let mut matching = root
+        .0
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case(CONFIG_KEY));
+    match matching.next() {
+        None => Ok(None),
+        Some((key, value)) if key == CONFIG_KEY && matching.next().is_none() => Ok(Some(*value)),
+        Some(_) => Err(invalid(None, CONFIG_KEY, FieldProblem::Ambiguous)),
+    }
 }
 
 // Preserve object member order and duplicates: cJSON_GetObjectItem finds the first key, without
@@ -189,16 +443,18 @@ pub fn load_reset_str(input: &str) -> Result<Vec<Box<NetworkSsidInfo>>, ResetErr
 // them as model fields.
 #[derive(Deserialize)]
 #[serde(transparent)]
-struct JsonObject(#[serde(deserialize_with = "object_members")] Vec<(String, Box<RawValue>)>);
+pub(crate) struct JsonObject<'a>(
+    #[serde(borrow, deserialize_with = "object_members")] pub(crate) Vec<(String, &'a RawValue)>,
+);
 
-fn object_members<'de, D>(deserializer: D) -> Result<Vec<(String, Box<RawValue>)>, D::Error>
+fn object_members<'de, D>(deserializer: D) -> Result<Vec<(String, &'de RawValue)>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     struct ObjectVisitor;
 
     impl<'de> Visitor<'de> for ObjectVisitor {
-        type Value = Vec<(String, Box<RawValue>)>;
+        type Value = Vec<(String, &'de RawValue)>;
 
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.write_str("a JSON object")
@@ -219,12 +475,12 @@ where
     deserializer.deserialize_map(ObjectVisitor)
 }
 
-impl JsonObject {
-    fn get(&self, name: &str) -> Option<&RawValue> {
+impl<'a> JsonObject<'a> {
+    fn get(&self, name: &str) -> Option<&'a RawValue> {
         self.0.iter().find_map(|(key, value)| {
             // cJSON stores object names as C strings, which end at the first NUL.
             let key = key.split('\0').next().unwrap_or_default();
-            key.eq_ignore_ascii_case(name).then_some(value.as_ref())
+            key.eq_ignore_ascii_case(name).then_some(*value)
         })
     }
 }
@@ -238,7 +494,7 @@ fn invalid(row: Option<usize>, field: &'static str, problem: FieldProblem) -> Re
 }
 
 fn required<'a>(
-    object: &'a JsonObject,
+    object: &JsonObject<'a>,
     field: &'static str,
     row: Option<usize>,
 ) -> Result<&'a RawValue, ResetError> {
@@ -247,8 +503,8 @@ fn required<'a>(
         .ok_or_else(|| invalid(row, field, FieldProblem::Missing))
 }
 
-fn parse<T: DeserializeOwned>(
-    value: &RawValue,
+fn parse<'a, T: Deserialize<'a>>(
+    value: &'a RawValue,
     field: &'static str,
     row: Option<usize>,
     expected: &'static str,
@@ -276,7 +532,7 @@ fn check_capacity(
 }
 
 fn optional_string<const CAP: usize>(
-    object: &JsonObject,
+    object: &JsonObject<'_>,
     field: &'static str,
     row: usize,
 ) -> Result<CStrBytes<CAP>, ResetError> {
@@ -289,7 +545,7 @@ fn optional_string<const CAP: usize>(
 }
 
 fn string_list<const COUNT: usize, const CAP: usize>(
-    object: &JsonObject,
+    object: &JsonObject<'_>,
     field: &'static str,
     row: usize,
 ) -> Result<BoundedVec<CStrBytes<CAP>, COUNT>, ResetError> {
@@ -317,13 +573,25 @@ fn string_list<const COUNT: usize, const CAP: usize>(
     })
 }
 
-fn hauls(object: &JsonObject, row: usize) -> Result<BoundedVec<HaulType, 8>, ResetError> {
+fn hauls(
+    object: &JsonObject<'_>,
+    row: usize,
+) -> Result<(BoundedVec<HaulType, 8>, Option<HaulType>), ResetError> {
+    const ORDERED_HAULS: [HaulType; 5] = [
+        HaulType::FRONTHAUL,
+        HaulType::BACKHAUL,
+        HaulType::IOT,
+        HaulType::CONFIGURATOR,
+        HaulType::HOTSPOT,
+    ];
+
     let Some(value) = object.get("HaulType") else {
-        return Ok(BoundedVec::new());
+        return Ok((BoundedVec::new(), None));
     };
     let strings: Vec<String> = parse(value, "HaulType", Some(row), "an array of strings")?;
     check_capacity(strings.len(), 8, "HaulType", Some(row))?;
     let mut items = Vec::with_capacity(strings.len());
+    let mut exact_haul = None;
     for value in &strings {
         if let Some(position) = value.as_bytes().iter().position(|byte| *byte == 0) {
             return Err(invalid(
@@ -334,22 +602,15 @@ fn hauls(object: &JsonObject, row: usize) -> Result<BoundedVec<HaulType, 8>, Res
         }
         // strncmp compares strlen(input) bytes, in this order: prefixes and the empty string
         // match, and unknown values become em_haul_type_max (dm_network_ssid.cpp:253-269).
-        let haul = if "Fronthaul".starts_with(value) {
-            HaulType::FRONTHAUL
-        } else if "Backhaul".starts_with(value) {
-            HaulType::BACKHAUL
-        } else if "IoT".starts_with(value) {
-            HaulType::IOT
-        } else if "Configurator".starts_with(value) {
-            HaulType::CONFIGURATOR
-        } else if "Hotspot".starts_with(value) {
-            HaulType::HOTSPOT
-        } else {
-            HaulType(5)
-        };
-        items.push(haul);
+        let matched = ORDERED_HAULS
+            .into_iter()
+            .find(|&haul| haul_name(haul).starts_with(value));
+        if strings.len() == 1 {
+            exact_haul = matched.filter(|&haul| haul_name(haul) == value);
+        }
+        items.push(matched.unwrap_or(HaulType(5)));
     }
-    BoundedVec::try_from_vec(items).map_err(|error| {
+    let items = BoundedVec::try_from_vec(items).map_err(|error| {
         invalid(
             Some(row),
             "HaulType",
@@ -358,7 +619,8 @@ fn hauls(object: &JsonObject, row: usize) -> Result<BoundedVec<HaulType, 8>, Res
                 capacity: error.capacity,
             },
         )
-    })
+    })?;
+    Ok((items, exact_haul))
 }
 
 fn haul_name(haul: HaulType) -> &'static str {
@@ -373,9 +635,12 @@ fn haul_name(haul: HaulType) -> &'static str {
     }
 }
 
-fn decode_row(value: &RawValue, row: usize) -> Result<Box<NetworkSsidInfo>, ResetError> {
-    let object: JsonObject = parse(value, "NetworkSSIDList", Some(row), "an object")?;
-    let haul_type = hauls(&object, row)?;
+fn decode_row(
+    value: &RawValue,
+    row: usize,
+) -> Result<(Box<NetworkSsidInfo>, Option<HaulType>), ResetError> {
+    let object: JsonObject<'_> = parse(value, "NetworkSSIDList", Some(row), "an object")?;
+    let (haul_type, exact_haul) = hauls(&object, row)?;
     let first_haul = haul_type
         .as_slice()
         .first()
@@ -419,7 +684,7 @@ fn decode_row(value: &RawValue, row: usize) -> Result<Box<NetworkSsidInfo>, Rese
 
     // A fresh upstream row is zeroed before decoding; Band and AKMsAllowed retain their string
     // elements and order, while HaulType is converted above (dm_network_ssid.cpp:45-106).
-    Ok(Box::new(NetworkSsidInfo {
+    let network = Box::new(NetworkSsidInfo {
         id,
         ssid: optional_string(&object, "SSID", row)?,
         pass_phrase: Secret::new(optional_string(&object, "PassPhrase", row)?),
@@ -433,5 +698,47 @@ fn decode_row(value: &RawValue, row: usize) -> Result<Box<NetworkSsidInfo>, Rese
         haul_type,
         auth_type: optional_string(&object, "AuthType", row)?,
         vlan_id,
-    }))
+    });
+    Ok((network, exact_haul))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_hauls_keep_row_order_and_require_a_single_canonical_name() {
+        let canonical = load_config_str(
+            r#"{"wfa-dataelements:Reset":{"NetworkSSIDList":[
+                {"HaulType":["Fronthaul"]}, {"HaulType":["Backhaul"]}, {"HaulType":["IoT"]},
+                {"HaulType":["Configurator"]}, {"HaulType":["Hotspot"]}
+            ]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            canonical.exact_hauls(),
+            &[
+                Some(HaulType::FRONTHAUL),
+                Some(HaulType::BACKHAUL),
+                Some(HaulType::IOT),
+                Some(HaulType::CONFIGURATOR),
+                Some(HaulType::HOTSPOT),
+            ]
+        );
+
+        let noncanonical = load_config_str(
+            r#"{"wfa-dataelements:Reset":{"NetworkSSIDList":[
+                {}, {"HaulType":[]}, {"HaulType":["Fronthaul","Backhaul"]},
+                {"HaulType":["Front"]}, {"HaulType":[""]}
+            ]}}"#,
+        )
+        .unwrap();
+        assert_eq!(noncanonical.exact_hauls(), &[None; 5]);
+
+        let case_variant = load_config_str(
+            r#"{"wfa-dataelements:Reset":{"NetworkSSIDList":[{"HaulType":["fronthaul"]}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(case_variant.exact_hauls(), &[None]);
+    }
 }
