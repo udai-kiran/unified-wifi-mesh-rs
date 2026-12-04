@@ -17,13 +17,7 @@ use em_types::{FreqBand, MacAddr, ProfileType, TlvType};
 
 use crate::admission::Gate;
 use crate::rules::RadioLink;
-use crate::{
-    CtrlCore, EM_MAX_RADIO_PER_AGENT, Frame, M2Handoff, MAX_QUERY_MIDS, RenewEpisode, SentM2,
-};
-
-/// The Renews one retry episode sends, the first included (`EM_MAX_RENEW_TX_THRESH`,
-/// `inc/em_base.h:115`).
-const MAX_RENEW_TX: u8 = 5;
+use crate::{CtrlCore, EM_MAX_RADIO_PER_AGENT, Frame, M2Handoff, MAX_QUERY_MIDS, SentM2};
 
 /// An M2 that was built and passed validation, with the time the build took.
 struct BuiltM2 {
@@ -31,6 +25,7 @@ struct BuiltM2 {
     build_us: u128,
     ssids: Option<Vec<Vec<u8>>>,
     nonce: [u8; 16],
+    m1_mid: u16,
 }
 
 impl<R: RandomSource> CtrlCore<R> {
@@ -71,11 +66,12 @@ impl<R: RandomSource> CtrlCore<R> {
     /// state if the sender has no peer model, is at the radio cap for a new radio, or
     /// is not admitted and requests another agent's radio (0014 D14).
     pub(crate) fn handle_wsc(&mut self, remote: MacAddr, cmdu: &[u8], now: Instant) {
-        let radio = match CmduHeader::parse(cmdu) {
-            Ok((_, area)) => readers::radio_id(area).ok().flatten(),
-            Err(_) => None,
-        };
-        let Some(radio) = radio else {
+        let route = CmduHeader::parse(cmdu).ok().and_then(|(header, area)| {
+            readers::radio_id(area)
+                .ok()?
+                .map(|radio| (radio, header.msg_id))
+        });
+        let Some((radio, m1_mid)) = route else {
             tracing::debug!(%remote, "WSC message without a radio identifier ignored");
             return;
         };
@@ -169,7 +165,7 @@ impl<R: RandomSource> CtrlCore<R> {
         // network rows, the message ID counter and the random source), so it is built and
         // validated before the radio changes. An M1 that cannot be answered, such as one
         // with no BSS capacity, then changes no node, link, chain, age or retry episode.
-        let Some(built) = self.build_m2_for(&m1, gate) else {
+        let Some(built) = self.build_m2_for(&m1, m1_mid, gate) else {
             return;
         };
         // Only an accepted M1 with a built and validated M2 refreshes the model. A
@@ -296,7 +292,12 @@ impl<R: RandomSource> CtrlCore<R> {
     /// (`ba4180b:src/em/config/em_configuration.cpp:4205-4221`).
     /// When no row qualifies, the port sends one Tear Down M2 while upstream sends no M2
     /// (`ba4180b:src/em/config/em_configuration.cpp:4223-4226`).
-    fn build_m2_for(&mut self, m1: &wsc::M1<'_>, gate: Option<Gate>) -> Option<BuiltM2> {
+    fn build_m2_for(
+        &mut self,
+        m1: &wsc::M1<'_>,
+        m1_mid: u16,
+        gate: Option<Gate>,
+    ) -> Option<BuiltM2> {
         let identity = self.identity();
         let rows = match gate {
             Some(Gate::Admitted { profile }) => {
@@ -343,6 +344,7 @@ impl<R: RandomSource> CtrlCore<R> {
             build_us,
             ssids,
             nonce: m1.enrollee_nonce(),
+            m1_mid,
         })
     }
 
@@ -383,6 +385,7 @@ impl<R: RandomSource> CtrlCore<R> {
             build_us,
             ssids,
             nonce,
+            m1_mid,
         } = built;
         let mid = CmduHeader::parse(&output.cmdu).map_or(0, |(header, _)| header.msg_id);
         let m2_count = count_wsc_tlvs(&output.cmdu);
@@ -391,8 +394,16 @@ impl<R: RandomSource> CtrlCore<R> {
             tracing::warn!(radio = %key.mac, "M2 hand-off failed; the M2's outputs are not applied");
             return;
         }
+        self.wake_answered(remote, key, m1_mid, nonce);
         if let Some(ssids) = ssids {
-            self.sent_m2.insert(key, SentM2 { ssids, nonce });
+            self.sent_m2.insert(
+                key,
+                SentM2 {
+                    ssids,
+                    nonce,
+                    m1_mid,
+                },
+            );
             self.query_mids.remove(&remote);
         }
         tracing::info!(radio = %key.mac, mid, m2s = m2_count, build_us, "M2 sent");
@@ -466,14 +477,13 @@ impl<R: RandomSource> CtrlCore<R> {
         }
     }
 
-    /// The proto tick of a radio node. A `misconfigured` radio gets the next Renew of its
-    /// retry episode (see [`Self::start_renew_episode`]). Otherwise it is the Topology Query of
+    /// The proto tick of a radio node. A `misconfigured` radio sends nothing: its device's
+    /// Renew episode does (`wake.rs`). Otherwise it is the Topology Query of
     /// `em_state_ctrl_topo_sync_pending` (`em_configuration.cpp:6869-6914`), only while
     /// `em_config` executes on it.
     pub(crate) fn dispatch_proto_tick(&mut self, key: NodeKey, now: Instant) {
         self.restart_proto_deadline(key, now);
         if key.kind == NodeKind::Radio && self.nodes.state(key) == Some(CtrlState::Misconfigured) {
-            self.retry_renew(key);
             return;
         }
         if key.kind != NodeKind::Radio
@@ -483,65 +493,6 @@ impl<R: RandomSource> CtrlCore<R> {
             return;
         }
         self.topology_query_tick(key);
-    }
-
-    /// Starts a Renew retry episode for a radio whose `em_config` was cancelled: the count
-    /// restarts at 0 and the first Renew goes out now.
-    ///
-    /// Upstream retries `em_configuration.cpp:850-938,6865-6866` up to
-    /// `EM_MAX_RENEW_TX_THRESH` (`inc/em_base.h:115`).
-    ///
-    /// intentional-difference:renew-retry-counter-per-episode. Upstream carries the count
-    /// from one episode to the next and clears it only at the threshold and in the
-    /// `cfg_renew` cancel hook (`em_configuration.cpp:935-938`, `em_orch_ctrl.cpp:171-175,
-    /// 418-420`), so a later cancel could start with a spent budget (R1).
-    ///
-    /// intentional-difference:renew-retry-without-cfg-renew-command. Upstream sends the
-    /// retries only while a `cfg_renew` command is in progress (`em.cpp:546-559`), which a
-    /// 10 s type-wide cancel ends (`em_orch_ctrl.cpp:157-163`). The controller has no such
-    /// command; the idle proto tick of a misconfigured radio sends them (R2).
-    ///
-    /// A cancel can ask twice for the same radio in one instant: `transient` asks for every
-    /// radio of the agent on the `topo_sync_pending` path, and `pre_process_cancel` asks again
-    /// for the radios whose stage was active. A radio whose episode already started at `now`
-    /// is left alone, so the first Renew goes out once. A cancel at a later instant starts a
-    /// fresh episode (R1).
-    pub(crate) fn start_renew_episode(&mut self, key: NodeKey, now: Instant) {
-        let started_now = self
-            .renew_counts
-            .get(&key)
-            .is_some_and(|episode| episode.started == now);
-        if started_now {
-            return;
-        }
-        self.send_renew(key);
-        // The retries are one idle second apart, the first one a second after this Renew.
-        self.restart_proto_deadline(key, now);
-        self.renew_counts.insert(
-            key,
-            RenewEpisode {
-                sent: 1,
-                started: now,
-            },
-        );
-    }
-
-    /// One retry of the episode, on the idle proto tick of a misconfigured radio.
-    fn retry_renew(&mut self, key: NodeKey) {
-        let Some(episode) = self.renew_counts.get(&key).copied() else {
-            return;
-        };
-        if episode.sent == 0 || episode.sent >= MAX_RENEW_TX {
-            return;
-        }
-        self.send_renew(key);
-        self.renew_counts.insert(
-            key,
-            RenewEpisode {
-                sent: episode.sent + 1,
-                ..episode
-            },
-        );
     }
 
     fn topology_query_tick(&mut self, key: NodeKey) {
@@ -730,29 +681,25 @@ impl<R: RandomSource> CtrlCore<R> {
         None
     }
 
-    /// Sends one AP-Autoconfiguration Renew for a radio (`em_configuration.cpp:850-926`).
-    pub(crate) fn send_renew(&mut self, key: NodeKey) {
-        let (Some(al_mac), Some(link)) = (self.al_mac, self.nodes.links.get(&key).copied()) else {
-            return;
-        };
-        let Some(band) = self.nodes.table.get(key).and_then(|node| node.band) else {
-            tracing::warn!(radio = %key.mac, "renew not sent: the radio has no band");
+    /// Sends one AP-Autoconfiguration Renew to the device (`em_configuration.cpp:850-926`).
+    pub(crate) fn send_renew(&mut self, agent_al: MacAddr, band: FreqBand) {
+        let Some(al_mac) = self.al_mac else {
             return;
         };
         let cmdu = match configuration::build_renew(al_mac, band, self.msg_ids.next_id()) {
             Ok(cmdu) => cmdu,
             Err(error) => {
-                tracing::warn!(radio = %key.mac, %error, "renew could not be built");
+                tracing::warn!(agent = %agent_al, %error, "renew could not be built");
                 return;
             }
         };
         if let Err(error) = validate(&cmdu, ProfileType::MULTI_AP_PROFILE_3) {
-            tracing::warn!(radio = %key.mac, %error, "renew failed validation, not sent");
+            tracing::warn!(agent = %agent_al, %error, "renew failed validation, not sent");
             return;
         }
-        tracing::info!(radio = %key.mac, agent = %link.agent_al, ?band, "renew sent");
+        tracing::info!(agent = %agent_al, ?band, "renew sent");
         self.outbox.push(Frame {
-            remote: link.agent_al,
+            remote: agent_al,
             cmdu,
         });
     }

@@ -20,6 +20,7 @@ use em_msg::wsc::{WscAttrId, WscAttrIter};
 use em_msg::{CmduHeader, TlvIter, readers, validate};
 use em_types::{FreqBand, MacAddr, MsgType, ProfileType, TlvType};
 
+use crate::admission::{Event, Step};
 use crate::{CtrlCore, Frame, M2Handoff};
 
 const CONTROLLER: MacAddr = MacAddr::new([2, 0, 0, 0, 0, 2]);
@@ -175,7 +176,15 @@ impl Harness {
             .collect()
     }
 
-    /// The Renews sent to `agent` for the radio of this band.
+    /// All Renews sent to `agent`.
+    fn renews_to(&self, agent: MacAddr) -> usize {
+        self.frames_of(MsgType::AP_AUTOCONFIGURATION_RENEW)
+            .iter()
+            .filter(|(_, frame)| frame.remote == agent)
+            .count()
+    }
+
+    /// The Renews sent to `agent` carrying this band.
     fn renews_for(&self, agent: MacAddr, band: FreqBand) -> usize {
         self.frames_of(MsgType::AP_AUTOCONFIGURATION_RENEW)
             .iter()
@@ -681,11 +690,11 @@ fn an_unknown_ssid_flags_a_mismatch_and_keeps_the_radios_waiting() {
     );
 }
 
-// Before 0014 D18 R1 the cancel sent exactly one Renew per radio and no retry. Now it starts
-// a retry episode: the first Renew at the cancel, then one per idle proto second, five in all
-// (upstream: em_configuration.cpp:850-938, EM_MAX_RENEW_TX_THRESH 5, em_base.h:115).
+// The 40 s cancel starts one episode for the device (0014 D17). The first Renew goes
+// out at the cancel, then one per second, five in all (upstream: em_configuration.cpp:850-938,
+// EM_MAX_RENEW_TX_THRESH 5, em_base.h:115).
 #[test]
-fn the_forty_second_cancel_marks_the_agents_radios_and_starts_a_renew_episode_each() {
+fn the_forty_second_cancel_marks_the_agents_radios_and_starts_one_renew_episode() {
     let (mut harness, _, _) = two_radios();
     harness.run_for(39 * SECOND);
     assert_eq!(harness.state(RADIO_24), CtrlState::TopoSyncPending);
@@ -698,30 +707,29 @@ fn the_forty_second_cancel_marks_the_agents_radios_and_starts_a_renew_episode_ea
     assert_eq!(harness.state(RADIO_24), CtrlState::Misconfigured);
     assert_eq!(harness.state(RADIO_5), CtrlState::Misconfigured);
     let renews = harness.frames_of(MsgType::AP_AUTOCONFIGURATION_RENEW);
-    // The first two Renews, one per radio in `radios_of` order (the order the radios were
-    // created), go out at the cancel.
+    // The first Renew and its first retry both name the band of the first waiting radio.
     let bands: Vec<FreqBand> = renews
         .iter()
-        .take(2)
         .map(|(_, frame)| {
             let (_, area) = CmduHeader::parse(&frame.cmdu).unwrap();
             assert_eq!(readers::al_mac_address(area).unwrap(), Some(CONTROLLER));
             readers::freq_band(area).unwrap().unwrap()
         })
         .collect();
-    assert_eq!(bands, [FreqBand::BAND_2_4_GHZ, FreqBand::BAND_5_GHZ]);
+    assert_eq!(bands, [FreqBand::BAND_2_4_GHZ, FreqBand::BAND_2_4_GHZ]);
+    assert_eq!(renews[1].0.abs_diff(renews[0].0), SECOND);
     assert!(renews.iter().all(|(_, frame)| frame.remote == AGENT));
 
-    // No command is left: no further Query; the retry ends at five Renews per radio.
+    // No command is left: no further Query, and the episode ends at five Renews.
     assert!(!harness.core.orch.is_type_in_progress(CommandType::EmConfig));
     let queries = harness.frames_of(MsgType::TOPOLOGY_QUERY).len();
     harness.run_for(120 * SECOND);
+    assert_eq!(harness.renews_to(AGENT), 5);
     assert_eq!(harness.renews_for(AGENT, FreqBand::BAND_2_4_GHZ), 5);
-    assert_eq!(harness.renews_for(AGENT, FreqBand::BAND_5_GHZ), 5);
     assert_eq!(harness.frames_of(MsgType::TOPOLOGY_QUERY).len(), queries);
 }
 
-// Before 0014 D18 R1 each cancel sent one Renew per radio; now five (see above).
+// Each device's cancel gets its own budget of five Renews (0014 D17).
 #[test]
 fn the_cancel_is_scoped_to_the_radios_of_the_agent() {
     let (mut harness, _, _) = two_radios();
@@ -732,13 +740,14 @@ fn the_cancel_is_scoped_to_the_radios_of_the_agent() {
     // The first agent timed out; the second has run for 22 s and is not touched.
     assert_eq!(harness.state(RADIO_5), CtrlState::Misconfigured);
     assert_eq!(harness.state(OTHER_RADIO), CtrlState::TopoSyncPending);
-    assert_eq!(harness.renews_for(OTHER_AGENT, FreqBand::BAND_5_GHZ), 0);
+    assert_eq!(harness.renews_to(OTHER_AGENT), 0);
 
     harness.run_for(22 * SECOND);
     assert_eq!(harness.state(OTHER_RADIO), CtrlState::Misconfigured);
     harness.run_for(20 * SECOND);
+    assert_eq!(harness.renews_to(AGENT), 5);
     assert_eq!(harness.renews_for(AGENT, FreqBand::BAND_2_4_GHZ), 5);
-    assert_eq!(harness.renews_for(AGENT, FreqBand::BAND_5_GHZ), 5);
+    assert_eq!(harness.renews_to(OTHER_AGENT), 5);
     assert_eq!(harness.renews_for(OTHER_AGENT, FreqBand::BAND_5_GHZ), 5);
 }
 
@@ -1033,6 +1042,7 @@ fn an_m1_whose_m2_cannot_be_built_does_not_restart_the_age() {
     assert_eq!(harness.state(RADIO_5), CtrlState::Misconfigured);
 }
 
+// A failed M2 build leaves the radio waiting in the device's episode (0014 D17).
 #[test]
 fn an_m1_whose_m2_cannot_be_built_does_not_end_a_renew_episode() {
     let mut harness = cancelled_single_radio();
@@ -1043,7 +1053,7 @@ fn an_m1_whose_m2_cannot_be_built_does_not_end_a_renew_episode() {
     let cmdu = m1_without_bss_capacity(&mut harness, AGENT, RADIO_5);
     harness.send(AGENT, &cmdu);
     assert_eq!(harness.state(RADIO_5), CtrlState::Misconfigured);
-    assert!(harness.core.renew_counts.contains_key(&key(RADIO_5)));
+    assert!(harness.core.wakes.contains_key(&AGENT));
     harness.run_for(20 * SECOND);
 
     assert_eq!(harness.state(RADIO_5), CtrlState::Misconfigured);
@@ -1398,7 +1408,8 @@ fn a_move_removes_the_old_owners_chain_even_when_the_m2_cannot_be_handed_over() 
 
 // Renew retry (0014 D18 R1, R2). Upstream retries up to EM_MAX_RENEW_TX_THRESH = 5 while a
 // cfg_renew command is in progress (em_configuration.cpp:850-938, em.cpp:546-559); the
-// controller has no such command, so the idle proto tick of a Misconfigured radio sends them.
+// controller has no such command, so each device episode sends them on its own deadline
+// (0014 D17).
 
 /// One agent, one radio, M1 answered, run to the 40 s cancel and its first Renew.
 fn cancelled_single_radio() -> Harness {
@@ -1460,26 +1471,28 @@ fn a_second_cancel_starts_a_fresh_episode_of_five() {
     );
 }
 
+// Each device's episode counts Renews independently of other devices (0014 D17).
 #[test]
-fn each_radio_has_its_own_retry_count() {
+fn each_device_has_its_own_retry_count() {
     let (mut harness, _, _) = two_radios();
     harness.run_for(20 * SECOND);
     harness.search(OTHER_AGENT);
     harness.m1(OTHER_AGENT, OTHER_RADIO, FreqBand::BAND_5_GHZ);
     // The first agent's episode is over (cancel at 41 s); the second agent's cancel is at 61 s.
     harness.run_for(28 * SECOND);
+    assert_eq!(harness.renews_to(AGENT), 5);
     assert_eq!(harness.renews_for(AGENT, FreqBand::BAND_2_4_GHZ), 5);
-    assert_eq!(harness.renews_for(AGENT, FreqBand::BAND_5_GHZ), 5);
-    assert_eq!(harness.renews_for(OTHER_AGENT, FreqBand::BAND_5_GHZ), 0);
+    assert_eq!(harness.renews_to(OTHER_AGENT), 0);
 
     harness.run_for(15 * SECOND);
-    let second_agent = harness.renews_for(OTHER_AGENT, FreqBand::BAND_5_GHZ);
+    let second_agent = harness.renews_to(OTHER_AGENT);
     assert!((1..5).contains(&second_agent));
-    assert_eq!(harness.renews_for(AGENT, FreqBand::BAND_5_GHZ), 5);
+    assert_eq!(harness.renews_to(AGENT), 5);
 
     harness.run_for(20 * SECOND);
+    assert_eq!(harness.renews_to(OTHER_AGENT), 5);
     assert_eq!(harness.renews_for(OTHER_AGENT, FreqBand::BAND_5_GHZ), 5);
-    assert_eq!(harness.renews_for(AGENT, FreqBand::BAND_2_4_GHZ), 5);
+    assert_eq!(harness.renews_to(AGENT), 5);
 }
 
 // The orchestrator activates one pending stage per pass, newest first. Reached here:
@@ -1487,6 +1500,7 @@ fn each_radio_has_its_own_retry_count() {
 // and are submitted again at once, with no pass in between, so both stages are pending.
 // The pass at the 40 s cancel activates the newest (OTHER_RADIO) before the hook runs;
 // RADIO_5 is still pending, so only the effects of `transient` can mark it.
+// The cancel starts one Renew episode for AGENT (0014 D17).
 #[test]
 fn a_radio_with_a_pending_em_config_stage_is_marked_and_renewed_by_the_cancel() {
     let (mut harness, _, _) = two_radios();
@@ -1512,13 +1526,14 @@ fn a_radio_with_a_pending_em_config_stage_is_marked_and_renewed_by_the_cancel() 
     assert_eq!(harness.state(RADIO_24), CtrlState::Misconfigured);
     assert_eq!(harness.state(RADIO_5), CtrlState::Misconfigured);
     harness.run_for(20 * SECOND);
-    assert_eq!(harness.renews_for(AGENT, FreqBand::BAND_5_GHZ), 5);
+    assert_eq!(harness.renews_to(AGENT), 5);
     assert_eq!(harness.renews_for(AGENT, FreqBand::BAND_2_4_GHZ), 5);
-    assert_eq!(harness.renews_for(OTHER_AGENT, FreqBand::BAND_5_GHZ), 0);
+    assert_eq!(harness.renews_to(OTHER_AGENT), 0);
 }
 
 // A move or an eviction is not a cancel (upstream comments out pre_process_cancel in
-// remove_chain_for_node, em_orch.cpp:252): it ends the retry and sends nothing.
+// remove_chain_for_node, em_orch.cpp:252). A move ends the device's episode when the
+// moved radio was its last waiting radio (0014 D17).
 #[test]
 fn a_move_during_the_retry_stops_it() {
     let mut harness = cancelled_single_radio();
@@ -1526,17 +1541,18 @@ fn a_move_during_the_retry_stops_it() {
     harness.run_for(SECOND);
     let sent = harness.renews_for(AGENT, FreqBand::BAND_5_GHZ);
     assert!((1..5).contains(&sent));
-    assert!(harness.core.renew_counts.contains_key(&key(RADIO_5)));
+    assert!(harness.core.wakes.contains_key(&AGENT));
 
     harness.m1(OTHER_AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
     assert_eq!(harness.owner(RADIO_5), Some(OTHER_AGENT));
-    assert!(!harness.core.renew_counts.contains_key(&key(RADIO_5)));
+    assert!(!harness.core.wakes.contains_key(&AGENT));
     harness.run_for(10 * SECOND);
 
     assert_eq!(harness.renews_for(AGENT, FreqBand::BAND_5_GHZ), sent);
     assert_eq!(harness.renews_for(OTHER_AGENT, FreqBand::BAND_5_GHZ), 0);
 }
 
+// Eviction drops the device's Renew episode (0014 D17).
 #[test]
 fn an_eviction_during_the_retry_stops_it() {
     let mut harness = Harness::new();
@@ -1550,7 +1566,7 @@ fn an_eviction_during_the_retry_stops_it() {
     // AGENT's model is the oldest; the new Search evicts it.
     harness.search(filler_agent(1000));
     assert!(harness.core.peer(AGENT).is_none());
-    assert!(harness.core.renew_counts.is_empty());
+    assert!(harness.core.wakes.is_empty());
     harness.run_for(20 * SECOND);
 
     assert_eq!(harness.renews_for(AGENT, FreqBand::BAND_5_GHZ), sent);
@@ -1639,6 +1655,7 @@ fn a_stuck_radio_cancels_only_the_radios_of_its_agent() {
 
 // Upstream's type cancel marks only the candidates of cancelled em_config commands
 // (em_orch.cpp:270-301). A sibling radio that finished its chain is not one of them.
+// The device's Renew episode still waits for that sibling's fresh M1 (0014 D17).
 #[test]
 fn a_stuck_radio_leaves_a_finished_sibling_radio_of_its_agent_alone() {
     let mut harness = Harness::new();
@@ -1663,9 +1680,9 @@ fn a_stuck_radio_leaves_a_finished_sibling_radio_of_its_agent_alone() {
     harness.run_for(60 * SECOND);
 
     assert_eq!(harness.state(RADIO_5), CtrlState::Misconfigured);
-    assert_eq!(harness.renews_for(AGENT, FreqBand::BAND_5_GHZ), 5);
+    assert_eq!(harness.renews_to(AGENT), 5);
     assert_eq!(harness.state(RADIO_24), CtrlState::TopoSynchronized);
-    assert_eq!(harness.renews_for(AGENT, FreqBand::BAND_2_4_GHZ), 0);
+    assert_eq!(harness.renews_for(AGENT, FreqBand::BAND_2_4_GHZ), 5);
 }
 
 // Rule (b) of the 40 s cancel: a radio stuck outside topo_sync_pending cancels
@@ -2703,6 +2720,7 @@ fn a_gated_globally_unknown_ssid_is_not_latched() {
     assert_eq!(harness.state(RADIO_24), CtrlState::TopoSynchronized);
 }
 
+// With admission enabled, the cancel still starts one Renew episode for the device (0014 D17).
 #[test]
 fn a_gated_mismatch_that_persists_ends_in_the_40_s_cancel() {
     let mut harness = Harness::gated(PER_DEVICE_RESET);
@@ -2731,8 +2749,8 @@ fn a_gated_mismatch_that_persists_ends_in_the_40_s_cancel() {
     harness.run_for(SECOND);
     assert_eq!(harness.state(RADIO_5), CtrlState::Misconfigured);
     assert_eq!(harness.state(RADIO_24), CtrlState::Misconfigured);
+    assert_eq!(harness.renews_to(AGENT), 1);
     assert_eq!(harness.renews_for(AGENT, FreqBand::BAND_5_GHZ), 1);
-    assert_eq!(harness.renews_for(AGENT, FreqBand::BAND_2_4_GHZ), 1);
 }
 
 #[test]
@@ -2981,4 +2999,407 @@ fn without_the_gate_any_mid_and_a_globally_known_ssid_are_accepted() {
     harness.response_with_bsses(AGENT, &[(OTHER_RADIO, b"back")], mid);
     assert_eq!(harness.state(RADIO_5), CtrlState::TopoSynchronized);
     assert_eq!(harness.state(RADIO_24), CtrlState::TopoSynchronized);
+}
+
+// Per-device Renew episode and admin wake (0014 D17). Tag: renew-retry-per-device.
+
+const WAKE_RESET: &str = r#"{
+  "em-rs:Config": {
+    "version": 1,
+    "device_profiles": {
+      "a": {"bands": {"5": ["front"], "2.4": ["back"]}},
+      "b": {"bands": {"5": ["back"]}},
+      "ordered": {"bands": {"5": ["back", "front"]}},
+      "band-limited": {"bands": {"2.4": ["front"]}}
+    },
+    "devices": {
+      "02:00:00:00:00:07": {"state": "approved", "device_profile": "b"},
+      "02:00:00:00:00:03": {"state": "approved", "device_profile": "ordered"},
+      "02:00:00:00:00:04": {"state": "approved", "device_profile": "band-limited"}
+    },
+    "admission": {"shared_with_upstream": false, "discovery_timeout_secs": 60}
+  },
+  "wfa-dataelements:Reset": {
+    "NetworkSSIDList": [
+      {"SSID": "front", "PassPhrase": "front-pass", "Band": ["2.4", "5"], "Enable": true,
+       "HaulType": ["Fronthaul"], "AuthType": "WPA2 Personal"},
+      {"SSID": "back", "PassPhrase": "back-pass", "Band": ["2.4", "5"], "Enable": true,
+       "HaulType": ["Backhaul"], "AuthType": "WPA3 Personal"}
+    ]
+  }
+}"#;
+
+fn pending_device_with_two_radios() -> Harness {
+    let mut harness = Harness::gated(WAKE_RESET);
+    harness.search(AGENT);
+    for (radio, band) in [
+        (RADIO_5, FreqBand::BAND_5_GHZ),
+        (RADIO_24, FreqBand::BAND_2_4_GHZ),
+    ] {
+        let session = harness.m1(AGENT, radio, band);
+        assert_tear_down(&harness, AGENT, session);
+        harness.frames.clear();
+    }
+    harness
+}
+
+/// Records the frames queued by an admin call without advancing the scheduler.
+fn collect_admin_frames(harness: &mut Harness) {
+    let offset = harness.offset();
+    harness
+        .frames
+        .extend(harness.core.outbox.drain(..).map(|frame| (offset, frame)));
+}
+
+#[test]
+fn the_episode_waits_for_every_radio_and_names_the_band_of_the_first_waiting_radio() {
+    // The retry waits for every radio and names the first waiting radio's band (0014 D17, 0014 E6).
+    let (mut harness, _, _) = two_radios();
+    harness.run_for(41 * SECOND);
+    assert_eq!(harness.state(RADIO_24), CtrlState::Misconfigured);
+    assert_eq!(harness.state(RADIO_5), CtrlState::Misconfigured);
+    assert_eq!(harness.renews_to(AGENT), 1);
+    assert_eq!(harness.renews_for(AGENT, FreqBand::BAND_2_4_GHZ), 1);
+
+    harness.m1(AGENT, RADIO_24, FreqBand::BAND_2_4_GHZ);
+    harness.run_for(SECOND);
+    assert_eq!(harness.renews_to(AGENT), 2);
+    assert_eq!(harness.renews_for(AGENT, FreqBand::BAND_5_GHZ), 1);
+    assert!(harness.core.wakes.contains_key(&AGENT));
+
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert!(!harness.core.wakes.contains_key(&AGENT));
+    harness.run_for(20 * SECOND);
+    assert_eq!(harness.renews_to(AGENT), 2);
+}
+
+#[test]
+fn the_episode_gives_up_one_second_after_the_fifth_renew() {
+    // The bounded retry gives up one second after the fifth send (0014 E6).
+    let mut harness = cancelled_single_radio();
+    harness.run_for(4 * SECOND);
+    assert_eq!(harness.renews_to(AGENT), 5);
+    assert!(harness.core.wakes.contains_key(&AGENT));
+
+    harness.run_for(SECOND);
+    assert!(harness.core.wakes.is_empty());
+    harness.run_for(60 * SECOND);
+    assert_eq!(harness.renews_to(AGENT), 5);
+}
+
+#[test]
+fn retries_wait_while_unregistered() {
+    // Renew retries pause while the controller is unregistered (0014 E6).
+    let mut harness = cancelled_single_radio();
+    assert_eq!(harness.renews_to(AGENT), 1);
+    harness.core.unregistered();
+    harness.run_for(10 * SECOND);
+    assert_eq!(harness.renews_to(AGENT), 1);
+
+    harness.core.registered(CONTROLLER).unwrap();
+    harness.run_for(10 * SECOND);
+    assert_eq!(harness.renews_to(AGENT), 5);
+}
+
+#[test]
+fn an_approve_wakes_a_pending_device_until_every_radio_answers() {
+    // Approval wakes every torn-down radio even if the first Renew is lost (0014 D17).
+    let mut harness = pending_device_with_two_radios();
+    assert!(matches!(
+        harness
+            .core
+            .apply_admission(AGENT, Event::Approve { profile: 0 }, harness.now),
+        Some(Ok(Step::Change { wake: true, .. }))
+    ));
+    collect_admin_frames(&mut harness);
+    assert_eq!(harness.renews_to(AGENT), 1);
+    harness.run_for(SECOND);
+    assert_eq!(harness.renews_to(AGENT), 2);
+
+    let mut radio = harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_single_ssid_m2(&harness, AGENT, &mut radio.session, b"front");
+    assert!(harness.core.wakes.contains_key(&AGENT));
+    harness
+        .frames
+        .retain(|(_, frame)| header_of(&frame.cmdu).msg_type != MsgType::AP_AUTOCONFIGURATION_WSC);
+    let mut radio = harness.m1(AGENT, RADIO_24, FreqBand::BAND_2_4_GHZ);
+    assert_single_ssid_m2(&harness, AGENT, &mut radio.session, b"back");
+    assert!(harness.core.wakes.is_empty());
+    harness.run_for(20 * SECOND);
+    assert_eq!(harness.renews_to(AGENT), 2);
+}
+
+#[test]
+fn a_revoke_wakes_the_device_and_its_m1_gets_tear_down() {
+    // Revocation wakes the device for Tear Down and requests a rotation warning (0014 D17, 0014 E6).
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(AGENT);
+    let mut radio = harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_single_ssid_m2(&harness, AGENT, &mut radio.session, b"front");
+    harness.frames.clear();
+
+    assert!(matches!(
+        harness
+            .core
+            .apply_admission(AGENT, Event::Revoke, harness.now),
+        Some(Ok(Step::Change {
+            wake: true,
+            warn_rotate: true,
+            ..
+        }))
+    ));
+    collect_admin_frames(&mut harness);
+    assert_eq!(harness.renews_to(AGENT), 1);
+    let radio = harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_tear_down(&harness, AGENT, radio);
+    assert!(harness.core.wakes.is_empty());
+}
+
+#[test]
+fn an_approve_without_radio_nodes_sends_no_renew() {
+    // Approval without radio nodes defers onboarding until the next M1 (0014 E6).
+    let mut harness = Harness::gated(WAKE_RESET);
+    harness.search(AGENT);
+    assert!(matches!(
+        harness
+            .core
+            .apply_admission(AGENT, Event::Approve { profile: 0 }, harness.now),
+        Some(Ok(Step::Change { wake: true, .. }))
+    ));
+    collect_admin_frames(&mut harness);
+    assert_eq!(
+        harness.frames_of(MsgType::AP_AUTOCONFIGURATION_RENEW).len(),
+        0
+    );
+    assert!(harness.core.wakes.is_empty());
+}
+
+#[test]
+fn an_unchanged_approve_sends_no_renew() {
+    // Approval with the same profile leaves the device asleep (0014 E6).
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(AGENT);
+    let mut radio = harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_single_ssid_m2(&harness, AGENT, &mut radio.session, b"front");
+    assert!(matches!(
+        harness
+            .core
+            .apply_admission(AGENT, Event::Approve { profile: 0 }, harness.now),
+        Some(Ok(Step::Unchanged(_)))
+    ));
+    collect_admin_frames(&mut harness);
+    assert_eq!(
+        harness.frames_of(MsgType::AP_AUTOCONFIGURATION_RENEW).len(),
+        0
+    );
+    assert!(harness.core.wakes.is_empty());
+}
+
+#[test]
+fn a_new_wake_replaces_a_running_one() {
+    // Re-approval replaces the running wake and starts a fresh five-send budget (0014 D17).
+    let mut harness = pending_device_with_two_radios();
+    assert!(matches!(
+        harness
+            .core
+            .apply_admission(AGENT, Event::Approve { profile: 0 }, harness.now),
+        Some(Ok(Step::Change { wake: true, .. }))
+    ));
+    harness.run_for(SECOND);
+    assert_eq!(harness.renews_to(AGENT), 2);
+
+    assert!(matches!(
+        harness
+            .core
+            .apply_admission(AGENT, Event::Approve { profile: 1 }, harness.now),
+        Some(Ok(Step::Change { wake: true, .. }))
+    ));
+    collect_admin_frames(&mut harness);
+    assert_eq!(harness.renews_to(AGENT), 3);
+    harness.run_for(20 * SECOND);
+    assert_eq!(harness.renews_to(AGENT), 2 + 5);
+}
+
+#[test]
+fn without_the_section_apply_admission_does_nothing() {
+    // Without an admission section, an admin call leaves the scheduler idle (0014 E6).
+    let mut harness = Harness::new();
+    harness.search(AGENT);
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert!(
+        harness
+            .core
+            .apply_admission(AGENT, Event::Approve { profile: 0 }, harness.now)
+            .is_none()
+    );
+    collect_admin_frames(&mut harness);
+    assert_eq!(
+        harness.frames_of(MsgType::AP_AUTOCONFIGURATION_RENEW).len(),
+        0
+    );
+}
+
+#[test]
+fn an_m1_from_before_the_wake_does_not_end_it() {
+    // An answered M1 with the pre-wake enrollee nonce leaves the radio waiting (0014 E6).
+    let mut harness = Harness::gated(WAKE_RESET);
+    harness.search(AGENT);
+    let (m1, session) = harness.build_m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    harness.send(AGENT, &m1);
+    assert_tear_down(&harness, AGENT, AgentRadio { session });
+
+    harness.run_for(SECOND);
+    let mid = harness.last_query_mid(AGENT);
+    harness.response_with_zero_bsses(AGENT, &[RADIO_5], mid);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSynchronized);
+
+    assert!(matches!(
+        harness
+            .core
+            .apply_admission(AGENT, Event::Approve { profile: 0 }, harness.now),
+        Some(Ok(Step::Change { wake: true, .. }))
+    ));
+    collect_admin_frames(&mut harness);
+    assert_eq!(harness.renews_to(AGENT), 1);
+
+    harness.send(AGENT, &m1);
+    let m2s = harness.frames_of(MsgType::AP_AUTOCONFIGURATION_WSC);
+    assert_eq!(m2s.len(), 2);
+    assert_eq!(m2s[1].1.remote, AGENT);
+    assert_eq!(harness.state(RADIO_5), CtrlState::WscM2Sent);
+    let waiting = &harness.core.wakes[&AGENT].waiting;
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].key, key(RADIO_5));
+
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert!(!harness.core.wakes.contains_key(&AGENT));
+}
+
+#[test]
+fn a_cancel_while_unregistered_keeps_all_five_renews() {
+    // An offline cancel preserves the full Renew budget until registration (0014 E6).
+    let (mut harness, _, _) = two_radios();
+    harness.run_for(39 * SECOND);
+    harness.core.unregistered();
+    harness.run_for(3 * SECOND);
+    assert_eq!(harness.state(RADIO_24), CtrlState::Misconfigured);
+    assert_eq!(harness.state(RADIO_5), CtrlState::Misconfigured);
+    assert_eq!(
+        harness.frames_of(MsgType::AP_AUTOCONFIGURATION_RENEW).len(),
+        0
+    );
+    assert!(harness.core.wakes.contains_key(&AGENT));
+
+    harness.core.registered(CONTROLLER).unwrap();
+    harness.run_for(20 * SECOND);
+    assert_eq!(harness.renews_to(AGENT), 5);
+}
+
+#[test]
+fn the_give_up_runs_while_unregistered() {
+    // The give-up deadline still runs offline after the fifth Renew (0014 E6).
+    let mut harness = cancelled_single_radio();
+    harness.run_for(4 * SECOND);
+    assert_eq!(harness.renews_to(AGENT), 5);
+    assert!(harness.core.wakes.contains_key(&AGENT));
+
+    harness.core.unregistered();
+    harness.run_for(2 * SECOND);
+    assert!(harness.core.wakes.is_empty());
+    assert!(
+        harness
+            .core
+            .next_deadline()
+            .is_none_or(|due| due >= harness.now)
+    );
+    assert_eq!(harness.renews_to(AGENT), 5);
+}
+
+#[test]
+fn overlapping_episodes_of_two_devices_keep_their_own_counts() {
+    // Concurrent device episodes each have their own five-Renew budget (0014 E6).
+    let mut harness = Harness::new();
+    harness.search(AGENT);
+    harness.search(OTHER_AGENT);
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    harness.run_for(2 * SECOND);
+    harness.m1(OTHER_AGENT, OTHER_RADIO, FreqBand::BAND_5_GHZ);
+
+    harness.run_for(41 * SECOND);
+    assert_eq!(harness.state(RADIO_5), CtrlState::Misconfigured);
+    assert_eq!(harness.state(OTHER_RADIO), CtrlState::Misconfigured);
+    assert!(harness.core.wakes.contains_key(&AGENT));
+    assert!(harness.core.wakes.contains_key(&OTHER_AGENT));
+
+    harness.run_for(20 * SECOND);
+    assert_eq!(harness.renews_to(AGENT), 5);
+    assert_eq!(harness.renews_to(OTHER_AGENT), 5);
+}
+
+#[test]
+fn a_move_leaves_the_other_radio_of_the_device_waiting() {
+    // A move leaves the other radio waiting, and the next Renew carries its band (0014 E6).
+    let (mut harness, _, _) = two_radios();
+    harness.search(OTHER_AGENT);
+    harness.run_for(41 * SECOND);
+    assert_eq!(harness.renews_to(AGENT), 1);
+    assert_eq!(harness.renews_for(AGENT, FreqBand::BAND_2_4_GHZ), 1);
+
+    harness.m1(OTHER_AGENT, RADIO_24, FreqBand::BAND_2_4_GHZ);
+    assert_eq!(harness.owner(RADIO_24), Some(OTHER_AGENT));
+    let waiting = &harness.core.wakes[&AGENT].waiting;
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].key, key(RADIO_5));
+
+    harness.run_for(SECOND);
+    assert_eq!(harness.renews_to(AGENT), 2);
+    assert_eq!(harness.renews_for(AGENT, FreqBand::BAND_5_GHZ), 1);
+}
+
+#[test]
+fn a_failed_hand_off_does_not_end_the_wake() {
+    // A fresh M1 counts only after successful M2 hand-off (0014 E6).
+    let mut harness = cancelled_single_radio();
+    harness.core.m2_handoff = M2Handoff::Fail;
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert!(harness.core.wakes.contains_key(&AGENT));
+
+    harness.run_for(20 * SECOND);
+    assert_eq!(harness.renews_to(AGENT), 5);
+}
+
+#[test]
+fn a_renewed_m1_that_reuses_the_nonce_with_a_new_mid_ends_the_wait() {
+    // Upstream's agent reuses its enrollee nonce (ba4180b:src/em/em.cpp:3231); a new MID marks a renewed M1 (0014 E6).
+    let mut harness = Harness::gated(WAKE_RESET);
+    harness.search(AGENT);
+    let (m1, session) = harness.build_m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    harness.send(AGENT, &m1);
+    assert_tear_down(&harness, AGENT, AgentRadio { session });
+
+    harness.run_for(SECOND);
+    let mid = harness.last_query_mid(AGENT);
+    harness.response_with_zero_bsses(AGENT, &[RADIO_5], mid);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSynchronized);
+
+    assert!(matches!(
+        harness
+            .core
+            .apply_admission(AGENT, Event::Approve { profile: 0 }, harness.now),
+        Some(Ok(Step::Change { wake: true, .. }))
+    ));
+    collect_admin_frames(&mut harness);
+    assert_eq!(harness.renews_to(AGENT), 1);
+
+    let (mut header, body) = CmduHeader::parse(&m1).unwrap();
+    header.msg_id = header.msg_id.wrapping_add(1);
+    let mut renewed_m1 = Vec::with_capacity(m1.len());
+    header.write(&mut renewed_m1);
+    renewed_m1.extend_from_slice(body);
+
+    harness.send(AGENT, &renewed_m1);
+    let m2s = harness.frames_of(MsgType::AP_AUTOCONFIGURATION_WSC);
+    assert_eq!(m2s.len(), 2);
+    assert_eq!(m2s[1].1.remote, AGENT);
+    assert!(!harness.core.wakes.contains_key(&AGENT));
 }
