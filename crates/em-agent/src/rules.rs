@@ -3,7 +3,7 @@
 //! The agent's orchestration rules for `dev_init`, `onewifi_cb` and `cfg_renew`
 //! (`src/orch/em_orch_agent.cpp`).
 
-use em_cmd::{Command, CommandType, NodeKey, NodeKind, OrchOp};
+use em_cmd::{CfgRenew, Command, CommandType, NodeKey, NodeKind, OrchOp};
 use em_core::{AgentState, Node, NodeTable};
 use em_orch::{OrchRole, RoleEffect, TransientOut};
 
@@ -121,8 +121,9 @@ impl OrchRole for AgentRules {
     }
 
     /// `dev_init`: every node except the AL node, in insertion order
-    /// (`em_orch_agent.cpp:320-345`). `cfg_renew`: the named radio
-    /// (`em_orch_agent.cpp:347-353`). `onewifi_cb`: the named radios that wait in
+    /// (`em_orch_agent.cpp:320-345`). `cfg_renew`: the listed radios that exist,
+    /// in list order (`em_orch_agent.cpp:347-353` names one; 0014 D17).
+    /// `onewifi_cb`: the named radios that wait in
     /// `owconfig_pending` (`em_orch_agent.cpp:397-405`).
     fn build_candidates(&self, cmd: &Command, _op: OrchOp, nodes: &Self::Nodes) -> Vec<NodeKey> {
         match cmd {
@@ -131,11 +132,15 @@ impl OrchRole for AgentRules {
                 .filter(|node| node.key.kind != NodeKind::Al)
                 .map(|node| node.key)
                 .collect(),
-            Command::CfgRenew(renew) => nodes
-                .get(renew.radio)
-                .filter(|node| node.key.kind == NodeKind::Radio)
-                .map(|node| node.key)
-                .into_iter()
+            Command::CfgRenew(renew) => renew
+                .radios
+                .iter()
+                .copied()
+                .filter(|key| {
+                    nodes
+                        .get(*key)
+                        .is_some_and(|node| node.key.kind == NodeKind::Radio)
+                })
                 .collect(),
             Command::OneWifiCb(callback) => callback
                 .radios
@@ -174,13 +179,7 @@ impl OrchRole for AgentRules {
             return false;
         };
         match cmd {
-            // `dev_init` and `cfg_renew` finish at the same states.
-            Command::DevInit(_) | Command::CfgRenew(_) => {
-                matches!(
-                    node.state,
-                    AgentState::OwconfigPending | AgentState::WscM2Processed
-                ) || node.state >= AgentState::TopoSynchronized
-            }
+            Command::DevInit(_) | Command::CfgRenew(_) => renew_finished(node.state),
             Command::OneWifiCb(_) => node.state == AgentState::TopoSynchronized,
             Command::EmConfig(_) => false,
         }
@@ -202,9 +201,9 @@ impl OrchRole for AgentRules {
     ///
     /// Upstream resets the start time only while DPP onboarding runs. The port
     /// resets a `dev_init`'s start time while any radio node is still searching or
-    /// waits for its M2, so its 10 s cancel cannot happen in an S2 flow. The cancel
-    /// resets only the node being iterated; the orchestrator marks the other
-    /// candidates finished at once.
+    /// waits for its M2, so its 10 s cancel cannot happen in an S2 flow. A `dev_init`
+    /// cancel resets only the node being iterated and marks the other candidates
+    /// finished at once.
     fn transient(
         &self,
         cmd: &Command,
@@ -223,6 +222,10 @@ impl OrchRole for AgentRules {
         }
         if matches!(cmd, Command::OneWifiCb(_)) {
             restart_every_radio(nodes, out);
+            return;
+        }
+        if let Command::CfgRenew(renew) = cmd {
+            reset_unfinished_renewed_radios(renew, nodes, out);
             return;
         }
         let Some(current) = nodes.get(node) else {
@@ -249,6 +252,14 @@ impl OrchRole for AgentRules {
         _out: &mut Vec<RoleEffect<AgentState>>,
     ) {
     }
+}
+
+/// Where `dev_init` and `cfg_renew` finish (`em_orch_agent.cpp:76-99`).
+fn renew_finished(state: AgentState) -> bool {
+    matches!(
+        state,
+        AgentState::OwconfigPending | AgentState::WscM2Processed
+    ) || state >= AgentState::TopoSynchronized
 }
 
 /// Upstream's cancel puts a radio below `topo_synchronized` back to `unconfigured`
@@ -301,6 +312,38 @@ fn restart_every_radio(nodes: &NodeTable<AgentState>, out: &mut TransientOut<Age
             radio.key,
             state_after_cancel(radio.state),
         ));
+    }
+}
+
+// intentional-difference:renew-timeout-all-radios
+//
+/// Upstream cancels the command and resets only the radio being iterated
+/// (`em_orch_agent.cpp:64-71`); the cancel marks the other candidates finished. With one
+/// `cfg_renew` for every radio (0014 D17), a second radio still waiting for its M2 would keep
+/// its WSC session until the recovery `dev_init` starts on a later pass; its node is already
+/// replaced with an `unconfigured` one when that `dev_init` is submitted, so the old M2 is
+/// refused either way. Every
+/// listed radio that has not finished goes back to `unconfigured` here, which clears its
+/// session (`apply`); the core's `reopen_search` then submits the one recovery `dev_init`.
+fn reset_unfinished_renewed_radios(
+    renew: &CfgRenew,
+    nodes: &NodeTable<AgentState>,
+    out: &mut TransientOut<AgentState>,
+) {
+    out.cancel(CommandType::CfgRenew);
+    for key in &renew.radios {
+        let Some(radio) = nodes.get(*key) else {
+            continue;
+        };
+        if renew_finished(radio.state) {
+            continue;
+        }
+        tracing::info!(
+            radio = %key.mac,
+            elapsed_secs = out.elapsed(),
+            "cfg_renew cancelled: time limit exceeded"
+        );
+        out.effect(RoleEffect::SetState(*key, state_after_cancel(radio.state)));
     }
 }
 

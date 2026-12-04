@@ -23,7 +23,7 @@ use em_msg::{CmduHeader, validate};
 use em_orch::{OrchRole, Orchestrator, RoleEffect};
 use em_types::{MacAddr, MsgType, ProfileType};
 
-use crate::platform::ConfirmedBss;
+use crate::platform::{AppliedConfig, Confirmation, ConfirmedBss};
 
 mod actor;
 pub mod cli;
@@ -77,6 +77,8 @@ impl std::error::Error for AlMacChanged {}
 pub struct ApplyRadioConfig {
     /// The radio the accepted M2 named.
     pub radio: MacAddr,
+    /// The apply's identifier; the platform's confirmation echoes it (0014 D17).
+    pub apply_id: u64,
     /// One configuration per M2 TLV, in M2 order.
     pub bss: Vec<BssConfig>,
 }
@@ -118,9 +120,12 @@ pub struct AgentCore<R: RandomSource = ProductionRandom> {
     random: R,
     /// The clock for the D9 timing logs; the only clock the core reads.
     measure_now: fn() -> Instant,
-    /// The BSS list of the last platform confirmation, standing in for the agent's model
-    /// (0013 D4).
+    /// The BSS list of the last accepted platform confirmation, standing in for the
+    /// agent's model (0013 D4).
     confirmed: Option<Vec<ConfirmedBss>>,
+    next_apply_id: u64,
+    /// The identifier of the latest apply handed to the platform, per radio (0014 D17).
+    latest_applies: Vec<AppliedConfig>,
     platform_requests: Vec<ApplyRadioConfig>,
     /// The `dev_init` that `reopen_search` submitted last. It can be a stale id: a Renew
     /// treats it as running only while the orchestrator still has the chain. The startup
@@ -173,6 +178,8 @@ impl<R: RandomSource> AgentCore<R> {
             random,
             measure_now,
             confirmed: None,
+            next_apply_id: 1,
+            latest_applies: Vec::new(),
             platform_requests: Vec::new(),
             recovery_dev_init: None,
         }
@@ -224,6 +231,25 @@ impl<R: RandomSource> AgentCore<R> {
     /// Takes the configurations the accepted M2s asked the platform to apply.
     pub fn take_platform_requests(&mut self) -> Vec<ApplyRadioConfig> {
         std::mem::take(&mut self.platform_requests)
+    }
+
+    fn request_apply(&mut self, radio: MacAddr, bss: Vec<BssConfig>) {
+        let apply_id = self.next_apply_id;
+        self.next_apply_id = apply_id.wrapping_add(1);
+        let apply = AppliedConfig { radio, apply_id };
+        match self
+            .latest_applies
+            .iter_mut()
+            .find(|entry| entry.radio == radio)
+        {
+            Some(entry) => *entry = apply,
+            None => self.latest_applies.push(apply),
+        }
+        self.platform_requests.push(ApplyRadioConfig {
+            radio,
+            apply_id,
+            bss,
+        });
     }
 
     /// A CMDU arrived from `remote`. The agent handles a Response, an M2, a Topology
@@ -295,12 +321,27 @@ impl<R: RandomSource> AgentCore<R> {
     //
     /// The platform applied every radio's configuration (0013 D4).
     ///
+    /// A confirmation counts only when it reports every radio's latest apply (0014 D17).
     /// Stores the BSS list and submits one `onewifi_cb` for every radio. Upstream drops a
     /// callback while one is in progress (`em_agent.cpp:276-277`); so does the port, after
     /// storing the list. While a radio still waits for its own configuration (a restart
     /// is under way) the port submits nothing: the platform confirms again once that
     /// radio is applied, and one `onewifi_cb` then covers the whole device.
-    pub fn platform_confirmed(&mut self, bss: Vec<ConfirmedBss>, now: Instant) {
+    pub fn platform_confirmed(&mut self, confirmation: Confirmation, now: Instant) {
+        // intentional-difference:confirmation-matches-applies
+        // Upstream takes OneWifi's callback as the current configuration
+        // (ba4180b:src/agent/em_agent.cpp:266-281); it carries no apply identifier. With a
+        // Renew on every radio (0014 D17), a confirmation produced before a radio's newest
+        // apply would start onewifi_cb, or replace the stored list, with that radio's old BSSs.
+        if self
+            .latest_applies
+            .iter()
+            .any(|apply| !confirmation.applies.contains(apply))
+        {
+            tracing::info!("platform confirmation ignored: not the latest apply of every radio");
+            return;
+        }
+        let bss = confirmation.bss;
         tracing::info!(bss = bss.len(), "platform confirmed");
         self.confirmed = Some(bss);
         let waiting = self.nodes.iter().any(|node| {

@@ -29,9 +29,10 @@ Base: `rdkcentral/unified-wifi-mesh` @ `ba4180b`.
   `src/em/em.cpp:86-92`.
 - `OneWifiCb` carries radio node keys in platform order; confirmed BSS records
   live in the role's model. The per-device list follows 0013 D4, while upstream
-  selects one candidate from the first BSS. `CfgRenew` carries the selected
-  radio key. `EmConfig` carries a radio key and the agent AL MAC for BSS
-  deletion. Callers are responsible for supplying radio-kind keys.
+  selects one candidate from the first BSS. `CfgRenew` carries the radio keys
+  the Renew covers, in node order (0014 D17); upstream names one radio.
+  `EmConfig` carries a radio key and the agent AL MAC for BSS deletion. Callers
+  are responsible for supplying radio-kind keys.
 - `EmConfig` stops after `TopoSync`; the rest of upstream's plan is deferred
   by 0013 D3.
 

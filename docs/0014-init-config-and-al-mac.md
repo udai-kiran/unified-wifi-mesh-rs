@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | **Accepted** (2026-11-22, user), rev 8 after two rounds of pre-implementation review. Open choices 3 and 6 wait for the Stage 1 result; the 0012 D9 amendment is conditional on Phase C. Phase A in progress: D2 to D4 implemented in `em-db` (erratum E2, 2026-12-03); D5 in `em-core`; D14 and D15 in `em-ctrl` (erratum E3); D5 selection, D6 and D17's fresh-M1 rule in `em-ctrl` (erratum E4) |
+| Status | **Accepted** (2026-11-22, user), rev 8 after two rounds of pre-implementation review. Open choices 3 and 6 wait for the Stage 1 result; the 0012 D9 amendment is conditional on Phase C. Phase A in progress: D2 to D4 implemented in `em-db` (erratum E2, 2026-12-03); D5 in `em-core`; D14 and D15 in `em-ctrl` (erratum E3); D5 selection, D6 and D17's fresh-M1 rule in `em-ctrl` (erratum E4); D17's agent change in `em-agent` (erratum E5) |
 | Date | 2026-11-22 |
 | Upstream | `rdkcentral/unified-wifi-mesh` @ `ba4180ba36748629f10c20babc4320dd69c9db4f` |
 | 1905 layer | `rdkcentral/ieee1905-rs` @ `a6443225db82f7e8aed1c29644d2ed0b947b4d6e` |
@@ -766,8 +766,66 @@ All of this applies only with the `em-rs:Config` section present; without it the
 8. **Empty selection.** When no row qualifies, one Tear Down M2 is sent where upstream sends no M2
    (`em_configuration.cpp:4223-4226`), as for the admission gate (E3).
 
+### E5 (2026-12-04): D17's agent change as implemented in `em-agent` (Stage 3 brief 5)
+
+K1 to K4 and item 5 accepted by the user (2026-12-04).
+
+All of this applies in both modes: the agent does not know whether the controller's file has the section.
+
+1. **`cfg_renew` carries a list (D17).** `em_cmd::CfgRenew` is `{ radios: Vec<NodeKey> }`; its candidates are the listed
+   radios that exist, in list order. Upstream names one radio (`ba4180b:src/orch/em_orch_agent.cpp:347-353`).
+2. **A Renew covers every radio (D17).** The agent walks its radios in node order. **K1:** the Renew's SupportedFreqBand
+   selects nothing; a Renew for a band the agent lacks, or with a band value the port does not know, still renews every
+   radio (EasyMesh §7.1: "irrespective of the value"). HEAD and upstream ignored both. **K2:** a radio whose
+   recorded controller is another AL MAC is skipped, as upstream (`ba4180b:src/agent/em_agent.cpp:2415-2433`). **K3:** a
+   radio in a state upstream refuses (`autoconfig_renew_pending`, `wsc_m2_pending`, `wsc_m2_processed`) is skipped and
+   logged; upstream drops the whole Renew when its band's radio is in such a state (`em_agent.cpp:2435-2447`). With no
+   radio left the Renew is ignored. One `cfg_renew` lists the rest. The existing drops (a `cfg_renew` in progress, a
+   recovery `dev_init` running) are unchanged. Tag `renew-all-radios`. **Limit (kept from HEAD):** radios still searching
+   under the startup `dev_init` (`unconfigured`, `autoconfig_rsp_pending`) are not refused, as upstream; the `cfg_renew`
+   stays queued until that `dev_init` is done with them and then onboards them again.
+   E4 item 4's limit "until brief 5, the agent re-runs only the first radio of the Renew's band" no longer holds.
+3. **Multi-radio timeout (D17).** When the shared `cfg_renew` passes 10 s, every listed radio that has not finished
+   (not `owconfig_pending`, `wsc_m2_processed` or at least `topo_synchronized`) returns to `unconfigured` at the cancel,
+   which clears its WSC session; finished radios are left alone. `reopen_search` then submits the one recovery
+   `dev_init`, as before, which onboards every radio again, finished ones included. Upstream resets only the radio being
+   iterated (`ba4180b:src/orch/em_orch_agent.cpp:64-71`); upstream's `cfg_renew` has one candidate. At HEAD the port
+   reset that one radio too; with several candidates the others were marked finished and kept their WSC session until the
+   recovery `dev_init` activated on a later pass. A late M2 was refused even then, because that
+   `dev_init`'s submission already replaces every radio node with an `unconfigured` one; the change is that no session
+   outlives the cancel. The per-radio 10 s M2 wait (0013 D5) can still fire first for one radio; the other radio's session
+   then lives until the recovery `dev_init` starts, as before (Codex review 5). Tag `renew-timeout-all-radios`.
+4. **Confirmation matches the current applies (D17).** Each accepted M2 gives the platform an apply with a `u64`
+   identifier from one counter per agent process (starting at 1). `Confirmation` carries, per radio it reports, the
+   identifier of the apply it reflects. **K4:** a confirmation counts only when, for every radio the agent has ever
+   applied, it carries that radio's latest identifier; otherwise it is ignored (logged at info): it is not stored for the
+   Topology Response and starts no `onewifi_cb`. A radio never applied puts no condition on it. Upstream's OneWifi callback
+   has no identifier (`ba4180b:src/agent/em_agent.cpp:266-281`). Tag `confirmation-matches-applies`.
+   **Limit:** a lost last confirmation leaves the radios in `owconfig_pending` with no `onewifi_cb`; as before this brief,
+   the controller's 40 s `em_config` cancel and Renew recover it (a Renew is accepted in `owconfig_pending`). A platform
+   adapter must list a radio whose apply was a Tear Down, or every later confirmation is ignored. An adapter must also take
+   a radio's applies in order: if an older apply finished after a newer one, its confirmation is ignored but the radio would
+   run the older BSSs while the agent reports the newer ones (Codex review 5 round 2; the fake platform applies at once).
+5. **No Topology Response while a radio renews (D17).** `autoconfig_renew_pending` sorts above `onewifi_bssconfig_ind`, so
+   upstream's Query gate lets it through (`ba4180b:src/em/config/em_configuration.cpp:6567-6592`); the answer would report the
+   BSSs from before the Renew and set every radio to `topo_synchronized`, finishing the `cfg_renew` with no WSC. The agent
+   ignores a Topology Query while any radio is in `autoconfig_renew_pending` (Codex review 5). Tag `query-waits-for-renew`.
+6. **Limits kept (Codex review 5).** (a) The Renew's sender is checked by the AL MAC TLV only, not by the frame's source,
+   as upstream (`em_agent.cpp:2408-2433`); a Renew now renews every radio, so a forged one reaches the whole AP. There is
+   no sender authentication before DPP (Stage 7). The renewed M1 goes to the recorded controller; upstream sends it to the
+   Renew's frame source (`ba4180b:src/em/config/em_configuration.cpp:6499-6504,6744-6748`). (b) A Renew queued behind the
+   startup `dev_init` names radio keys only; a radio
+   that meanwhile answers another controller's Response sends its renewed M1 to that controller. HEAD had this for one radio.
+   (c) The controller still counts Renews per radio (D18, Stage 2); each Renew now renews every radio, so one episode can send
+   up to five Renews per radio, the agent dropping those that arrive while its `cfg_renew` runs. Brief 6's per-device
+   scheduler (D17) replaces the per-radio count. (d) Radios owned by two controllers can run two `cfg_renew`s with
+   disjoint candidates; a confirmation that arrives while the first one's `onewifi_cb` runs starts no second one, so the
+   other radio waits for that `onewifi_cb`'s timeout and the restart (as at HEAD).
+
 ## Revision history
 
+- Erratum E5 (2026-12-04): D17's agent change as implemented in `em-agent` (Stage 3 brief 5); K1 to K4, items 5 and 6 from
+  Codex review 5; K1 to K4 and item 5 accepted by the user.
 - Erratum E4 (2026-12-03): D5, D6 and D17's fresh-M1 rule as implemented in `em-ctrl` (Stage 3 brief 4); J1 to J6.
 - Erratum E3 (2026-12-03): D14 and D15 as implemented in `em-ctrl` (Stage 3 brief 3); I10 to I15, I15 decided by the
   user.
