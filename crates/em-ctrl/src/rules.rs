@@ -166,9 +166,9 @@ impl OrchRole for CtrlRules {
     /// `em_orch_ctrl.cpp:60-92,142-150`. Two rules:
     ///
     /// (a) A radio in `topo_sync_pending` past 40 s: every radio of its agent is set
-    /// misconfigured and sent its first Renew, and `em_config` is cancelled for them
-    /// ([`cancel_em_config_of_agent`]); upstream's 40 s path does the same itself
-    /// (`em_orch_ctrl.cpp:75-92`). While a mismatch is flagged nothing happens here: the
+    /// misconfigured. The cancel starts its device's Renew episode (0014 D17) and cancels
+    /// `em_config` for those radios ([`cancel_em_config_of_agent`]). Upstream handles the
+    /// 40 s path in `em_orch_ctrl.cpp:75-92`. While a mismatch is flagged nothing happens here: the
     /// SSID-mismatch path (a 120 s limit with a Query every 10 s) belongs to S3 (tag
     /// `ssid-mismatch-path-deferred`).
     ///
@@ -223,8 +223,8 @@ impl OrchRole for CtrlRules {
     /// `em_orch_ctrl.cpp:404-416`: a cancelled `em_config` leaves the radio misconfigured.
     ///
     /// Every cancel of a radio's `em_config` that reaches an active stage runs this hook and
-    /// starts one Renew retry episode. The 40 s cancel of [`Self::transient`] has started it
-    /// for its radios already; the second start in the same instant does nothing. A stage
+    /// starts its device's Renew episode (0014 D17). The 40 s cancel of [`Self::transient`]
+    /// has started it already; a second start in the same instant does nothing. A stage
     /// still pending is dropped without this hook, as upstream. Upstream posts a
     /// `cfg_renew` bus event and also sends the Renew itself on the 40 s path
     /// (`em_orch_ctrl.cpp:75-92`); the controller has no `cfg_renew` command (tag
@@ -242,12 +242,12 @@ impl OrchRole for CtrlRules {
     }
 }
 
-/// The 40 s `topo_sync_pending` path: marks the given radios misconfigured, sends each its
-/// first Renew, and cancels their `em_config` (`em_orch_ctrl.cpp:75-92`). The effects come
-/// first because a radio whose stage is still pending is removed by the cancel without a
-/// cancel hook. The Renews go out in the order of `radios`, as upstream
-/// enumerates the radios (`em_orch_ctrl.cpp:81-90`); the hook's own Renew requests of the
-/// scoped cancel come later in the same instant and are dropped.
+/// The 40 s `topo_sync_pending` path: marks the given radios misconfigured, starts the
+/// agent's Renew episode, and cancels their `em_config` (`em_orch_ctrl.cpp:75-92`).
+/// The effects come first because a radio whose stage is still pending is removed by the
+/// cancel without a hook. Renew requests follow the order of `radios` (`em_orch_ctrl.cpp:81-90`).
+/// The first request starts the episode. Further requests in that instant, including
+/// those from the scoped cancel's hook, leave the episode alone (0014 D17).
 fn cancel_em_config_of_agent(out: &mut TransientOut<CtrlState>, radios: Vec<NodeKey>) {
     for radio in &radios {
         out.effect(RoleEffect::SetState(*radio, CtrlState::Misconfigured));

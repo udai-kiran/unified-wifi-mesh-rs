@@ -228,17 +228,11 @@ prints:
   Searches and Topology Queries are summarised by count and first and last time);
 - the `tc -s filter show` statistics from just before the removal (dropped packet counts prove the filter acted);
 - the eight points of D10 check 5's prediction as yes or no (restart discovery after the lost M2; the controller's
-  40 s `em_config` cancel and a renew for each radio inside the block; the eviction; the `onewifi_cb` timeout (an `onewifi_cb cancelled` line and a `restart discovery`
+  40 s `em_config` cancel and a renew to the agent inside the block; the eviction; the `onewifi_cb` timeout (an `onewifi_cb cancelled` line and a `restart discovery`
   line with reason `onewifi_cb timeout`, both after the block) and a second
   `dev_init`; both radios `topo_synchronized` on both roles after the block), and a `RESULT 5` line.
 
-Check 5r (gating) counts the controller's `renew sent` lines per radio. Every `em_config` cancel starts a Renew retry
-episode: one Renew at once, then one per idle second while the radio is misconfigured, 5 in total. The 40 s cancel falls
-inside the block, so each radio (`02:00:00:00:01:01` and `02:00:00:00:01:02`) must have exactly 5 `renew sent` lines
-between the installation and the removal of the block, and exactly 5 over the whole controller log after the
-installation (a 6th line after the block lifts fails). The script prints `PASS 5r renew retry ...` or
-`FAIL 5r renew retry: ...` with the per-radio counts and the time of each line in seconds from the installation. A
-check that finds no `renew sent` line fails, like the other counts.
+Check 5r (gating) counts the controller's `renew sent` lines per device. One Renew retry episode sends one Renew at once, then one per second, for 5 in total per device (0014 D17, erratum E6). The agent (`02:42:c0:a8:65:02`) must get exactly 5 `renew sent` lines between installation and removal of the block, and exactly 5 after installation across the whole controller log. The script prints the count and the time of each line in seconds from the installation. A check that finds no `renew sent` line fails, like the other counts.
 
 It exits 0 when it could run and check 5r passed (a prediction that did not hold is a result, not a failure) and 1
 when check 5r failed or the run could not happen (for example, the filter could not be installed).

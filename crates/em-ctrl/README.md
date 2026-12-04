@@ -79,32 +79,47 @@ tests use. The clock is read only for the M2 build timing (`build_us`).
   agent's first radio and is logged (`ssid mismatch`); the 120 s mismatch path is S3. With the
   `em-rs:Config` section the flag is not set and the Response is rejected (see below, J6).
 - **40 s cancel.** A radio in `topo_sync_pending` more than 40 s into `em_config`, with no
-  mismatch flagged, sets every radio of its agent `misconfigured`, starts a Renew retry
-  episode for each (below) and cancels their `em_config` (`cancel_scoped`). A radio in
+  mismatch flagged, sets every radio of its agent `misconfigured`, starts the agent's Renew
+  episode (below) and cancels their `em_config` (`cancel_scoped`). A radio in
   another state past 40 s cancels the `em_config` of its agent's radios only; the cancel
-  hook then sets `misconfigured` and starts an episode for the radios whose stage was
-  active. No command is left, so no Query follows.
+  hook then sets the radios whose stage was active `misconfigured` and starts the agent's
+  episode. No command is left, so no Query follows.
 
 Log lines for the Docker checks: `radio node created` (radio, agent, band), `M2 sent`
 (radio, mid, m2s, build_us), `M2 dropped by test switch`, `Topology Query sent` (agent, radio),
 `Topology Response handled` (agent), `topo_synchronized` (radio), `ssid mismatch`,
-`em_config cancelled`, `renew sent` (radio, agent, band). An M1 without a peer model logs
+`em_config cancelled`, `renew sent` (agent, band), `wake complete: every radio sent a fresh M1` (agent),
+`wake stopped after five Renews; these radios never answered` (agent, radios). An M1 without a peer model logs
 `M1 dropped: no peer model for this agent`.
 
-### Renew retry and per-agent age (0014 D18 R1, R2, S2-04)
+### Renew retry, admin wake and per-agent age (0014 D17, D18 R1, R2, S2-04; erratum E6)
 
-`CtrlRules::transient` (the 40 s path of a radio in `topo_sync_pending`) and
+One scheduler per device (`src/wake.rs`, `CtrlCore::wakes`, a `SortedVecMap` keyed by the
+agent's AL MAC; no entry means no episode) serves both the 40 s cancel and the admin wakes, in
+both modes. `CtrlRules::transient` (the 40 s path of a radio in `topo_sync_pending`) and
 `CtrlRules::pre_process_cancel` (every cancel that reaches an active stage) set a cancelled
 radio `misconfigured` and emit `RoleEffect::Renew`; the core turns each one into
-`start_renew_episode`, the only place a first Renew is sent. It sends one Renew (count 1),
-and the radio's count lives in `CtrlCore::renew_counts` (a `SortedVecMap` keyed by radio; an
-entry stays once its episode has sent five, and a move or an eviction removes it; no entry
-means no episode). On the 1 s proto tick of a `misconfigured` radio with a count of 1 to 4
-the core sends one more Renew (`renew sent`) and counts it, so a radio gets five Renews,
-then none. An M1 sets the radio to another state, which ends the retry. A move or an eviction
-is not a cancel: `reset_radio_per_radio_state` drops the count and nothing is sent. The retry is upstream's
-(`em_orch_ctrl.cpp:75-92,171-175,403-420`, `em_configuration.cpp:850-938,6865-6866`,
-`EM_MAX_RENEW_TX_THRESH` 5 at `em_base.h:115`).
+`start_wake` for the radio's owner. `CtrlCore::apply_admission` (called by the admin requests
+from brief 7) applies a D15 transition and, when it asks for a wake and the device has radio
+nodes, calls `start_wake` too.
+
+`start_wake` takes every radio of the device as waiting, with the CMDU MID and nonce of its last
+answered M1 (recorded only with the section), and sends the first Renew to the device at once (while unregistered, on the first tick
+after registration). A second start in the same instant as a running episode's does nothing; a
+later one replaces the episode with a fresh five. Each Renew carries the band of the first
+radio still waiting. The retries go out 1 s apart on the episode's own deadline, five Renews in
+all, only while registered. A radio stops waiting when an M1 that is not a copy of that one (same MID
+and nonce, a heuristic; upstream agents reuse the nonce, 0014 E6) is answered through the radio flow (the M2 is handed over, Tear Down included); when none is left the
+episode ends. One second after the fifth Renew it ends, also while unregistered, and logs the
+radios that never answered. A move or an eviction is not a
+cancel: the radio leaves every episode (an eviction drops the agent's episode) and nothing is
+sent. The retry is upstream's (`em_orch_ctrl.cpp:75-92,171-175,403-420`,
+`em_configuration.cpp:850-938,6865-6866`, `EM_MAX_RENEW_TX_THRESH` 5 at `em_base.h:115`).
+
+- `intentional-difference:renew-retry-per-device`: upstream counts Renews per radio node
+  (`m_renew_tx_cnt`, `em_configuration.cpp:850-939`) and names that radio's band; the port's
+  agent renews every radio on any Renew (0014 D17, E5), so the controller keeps one episode
+  per device that stops when every radio has sent a fresh M1 since the start.
 
 - `intentional-difference:renew-retry-counter-per-episode`: upstream carries the count from
   one episode to the next and clears it only at the threshold and in the `cfg_renew` cancel
@@ -124,13 +139,15 @@ is not a cancel: `reset_radio_per_radio_state` drops the count and nothing is se
   and renewed, by the cancel hook, as upstream.
 
 The two cancel branches mark different radios. Rule (a): a radio in `topo_sync_pending` past 40 s
-sets every radio of its agent `misconfigured` and sends it a Renew, then cancels their `em_config`;
+sets every radio of its agent `misconfigured` and starts its Renew episode, then cancels their `em_config`;
 upstream's 40 s path does the same itself (`em_orch_ctrl.cpp:75-92`). Rule (b): a radio in any
 other state past 40 s only cancels `em_config` for the radios of its agent (`transient`). Upstream
 cancels the whole type there (`em_orch_ctrl.cpp:142-150`), and its cancel hook marks and renews
 the candidates of the active stages only; a stage still pending is dropped silently
 (`em_orch.cpp:278-302`). Here `pre_process_cancel` is that hook. So a radio whose `em_config` was
-still queued is left with no chain, Query or Renew until its agent sends a new M1, as upstream. A
+still queued is left `unconfigured` with no chain or Query until its agent sends a new M1, as
+upstream; the hook of an active sibling starts the device's episode, which counts that radio
+among the waiting ones (and its band can be the one the Renews carry, 0014 E6 L1). A
 sibling whose finished stage is still in the orchestrator's active list is hooked, as upstream;
 once its chain is destroyed it is left alone. The tests reach rule (b) by setting a
 radio's state directly, or through the test-only hand-off failure, which leaves a radio in
@@ -218,7 +235,8 @@ band bullet at the end of the per-device section, which applies in both modes.
 - The radio's band follows every M1 answered through the radio flow (not a stateless Tear Down), as upstream (E4 item 7). RF Bands 60 GHz is kept as 60 GHz
   where upstream maps it to 6 GHz (`intentional-difference:rf-band-60-ghz-kept`, as node creation already did;
   `ba4180b:src/em/config/em_configuration.cpp:390-402`, `ba4180b:inc/em_base.h:153-157`).
-- Not yet: the save of AutoRejected entries (brief 7), the wake (brief 6), admin requests (brief 7).
+- Not yet: the save of AutoRejected entries (brief 7) and the admin requests (brief 7), which will call
+  `apply_admission` (the wake itself is done, brief 6; see "Renew retry, admin wake and per-agent age").
 
 ## Running (note 0012 D7, D9)
 
@@ -300,8 +318,13 @@ cover M1 routing (new node, reset, no peer model, a radio in `wsc_m2_sent`), an 
 agent side accepts with the reset file's SSIDs, the output order (a radio in
 `topo_sync_pending` after a second M1), a failed hand-off, `--test-drop-first-m2`, the
 device-wide Query gate, a Topology Response, an SSID mismatch, the 40 s cancel with five
-Renews per radio, the retry (an M1, a move and an eviction stop it; a second cancel starts a
-fresh five; counts per radio), the per-agent 40 s age, the cancel scoped to one agent, and a
+Renews per device, the retry (an M1 from every radio, a move and an eviction stop it; a second
+cancel starts a fresh five; counts per device; the band of the first waiting radio; no retry
+while unregistered, all five kept for a cancel while unregistered, the give-up after the fifth also
+while unregistered; overlapping episodes of two devices; a stale pre-wake M1, a failed hand-off and a
+move of one radio do not end the episode), the admin wake (approve, revoke, re-approve
+replacing a running wake, no wake without radio nodes or for an unchanged approve, nothing
+without the section), the per-agent 40 s age, the cancel scoped to one agent, and a
 new `em_config` after the cancel.
 
 The replay tests (`replay_same_seed_gives_identical_output`, `replay_core_seed_reaches_m2`, 0016
@@ -327,8 +350,8 @@ different core seed must change the core's M2. They check output determinism onl
   `topo_sync_pending` when `topo_sync` starts) is a readiness effect of
   `ready_for_exec`, which the orchestrator applies just before it starts the node.
 - Upstream's cancel hook also posts a `cfg_renew` bus event (`em_orch_ctrl.cpp:404-416`);
-  the port sets the radio `misconfigured` and sends the first renew itself, and the
-  `misconfigured` proto tick sends the rest, five renews in all (see "Renew retry").
+  the port sets the radio `misconfigured` and starts its device's Renew episode, which sends
+  five renews in all (see "Renew retry").
 - The Topology Response is validated at profile 3, and the SSIDs are compared with every
   row of the list, enabled or not. Upstream uses the peer's profile.
 - A radio node's profile is the one in the agent's peer model. The M2 hand-off in the core

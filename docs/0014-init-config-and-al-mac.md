@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | **Accepted** (2026-11-22, user), rev 8 after two rounds of pre-implementation review. Open choices 3 and 6 wait for the Stage 1 result; the 0012 D9 amendment is conditional on Phase C. Phase A in progress: D2 to D4 implemented in `em-db` (erratum E2, 2026-12-03); D5 in `em-core`; D14 and D15 in `em-ctrl` (erratum E3); D5 selection, D6 and D17's fresh-M1 rule in `em-ctrl` (erratum E4); D17's agent change in `em-agent` (erratum E5) |
+| Status | **Accepted** (2026-11-22, user), rev 8 after two rounds of pre-implementation review. Open choices 3 and 6 wait for the Stage 1 result; the 0012 D9 amendment is conditional on Phase C. Phase A in progress: D2 to D4 implemented in `em-db` (erratum E2, 2026-12-03); D5 in `em-core`; D14 and D15 in `em-ctrl` (erratum E3); D5 selection, D6 and D17's fresh-M1 rule in `em-ctrl` (erratum E4); D17's agent change in `em-agent` (erratum E5); D17's per-device retry and wake in `em-ctrl` (erratum E6) |
 | Date | 2026-11-22 |
 | Upstream | `rdkcentral/unified-wifi-mesh` @ `ba4180ba36748629f10c20babc4320dd69c9db4f` |
 | 1905 layer | `rdkcentral/ieee1905-rs` @ `a6443225db82f7e8aed1c29644d2ed0b947b4d6e` |
@@ -822,8 +822,62 @@ All of this applies in both modes: the agent does not know whether the controlle
    disjoint candidates; a confirmation that arrives while the first one's `onewifi_cb` runs starts no second one, so the
    other radio waits for that `onewifi_cb`'s timeout and the restart (as at HEAD).
 
+### E6 (2026-12-04): D17's per-device retry and wake as implemented in `em-ctrl` (Stage 3 brief 6)
+
+Items 1 to 4 apply in both modes (D18: "In Stage 3 the cancel path and admin wakes share one per-device scheduler"); item 5,
+the admin path, needs the section. D17 leaves L1 to L4 open; the implementation takes the following (accepted by the user, 2026-12-04).
+
+1. **One episode per device (D17, D18).** The per-radio count of Stage 2 (`renew_counts`) is replaced by one Renew retry
+   episode per agent AL MAC (`crates/em-ctrl/src/wake.rs`). The 40 s cancel (both rules) and the cancel hook start the episode
+   of the cancelled radio's owner; an admin wake starts the device's own. At the start every radio the controller knows for the
+   device waits; the first Renew goes out at once. A second start in the same instant as a running episode's start does nothing (the cancel asks once per
+   radio); a start at a later instant replaces a running episode with a fresh five (D17: "replaces a running one"). Once an
+   episode has ended, any start begins a new one, also in the same instant: a new admin decision wakes again. E5 item 6(c)
+   no longer holds: one episode sends at most five Renews per device. Tag `renew-retry-per-device` (upstream counts per radio,
+   `m_renew_tx_cnt`, `ba4180b:src/em/config/em_configuration.cpp:850-939`).
+2. **L1, the band.** A per-device Renew still carries one SupportedFreqBand TLV. Each Renew carries the band of the **first
+   radio still waiting**, in node order. The port's agent ignores the band (E5 K1); an agent that renews by band, as upstream
+   does, then gets each retry for a radio that has not answered. Five Renews stay five CMDUs (D17), not one per band. **Limit (Codex review 6):** on an agent that renews only the radio of
+   the named band, a first waiting radio that never answers takes all five Renews, so a ready radio on another band gets none;
+   a finished sibling first in node order (the 40 s cancel's rule (b)) can take them too; two radios on one band depend on the
+   agent's choice among them. The port's agent is not affected (E5 K1). Rotating the band among waiting radios within the five
+   is the fix if Stage 4 needs it.
+3. **L2, cadence and end.** Retries go out 1 s after the previous Renew on the episode's own deadline (no longer the proto
+   tick of a `misconfigured` radio), and only while the transport is registered, like the proto ticks. The first Renew of a
+   start is sent at once when registered; a start while unregistered (the transport would drop the frame) sends nothing and
+   its first Renew goes out on the first tick after registration, so all five reach the transport. One second after the fifth
+   Renew the episode ends and logs at warn the radios that never answered; this give-up runs also while unregistered.
+4. **L3, a fresh M1.** A radio stops waiting when an M1 for it from the device is answered through the radio flow (the M2,
+   Tear Down included, is handed over) unless it carries both the CMDU message ID and the enrollee nonce of the radio's last
+   M1 answered before the start. With the section, a delayed copy of that M1 reaching a `topo_synchronized` radio is answered
+   (E4 item 5 checks the nonce only in `wsc_m2_sent`) but does not end the wake (Codex review 6 round 1); without the section
+   nothing is recorded and any answered M1 counts. The MID is needed because upstream's agent generates its enrollee nonce
+   once per radio object (`ba4180b:src/em/em.cpp:3231`) and reuses it in every M1
+   (`ba4180b:src/em/config/em_configuration.cpp:3355-3360`), with a new MID each time (`:4293`); by nonce alone its renewed
+   M1 would never count (Codex review 6 round 2). The pair is a heuristic: an upstream agent whose 16-bit MID counter went
+   through a full cycle between two M1s of one radio repeats it, and that radio then stays waiting (its M2 is still sent;
+   the episode only spends its remaining Renews on that radio's band). Only a per-exchange nonce would make it exact
+   (Codex review 6 round 3; accepted). An ignored identical retransmission (E4 item 5), an M1 whose M2 cannot be built, a
+   failed hand-off and a stateless Tear Down (E3 item 3) do not count. A move or an eviction removes the radio from the
+   episode; an eviction removes the agent's episode; an emptied episode ends without a Renew.
+5. **L4, the admin entry point.** `CtrlCore::apply_admission` applies a D15 transition and, when it returns `wake` and the
+   device has radio nodes, starts the episode; without radio nodes it only logs "no radio nodes to wake" (its next M1 goes through the gate, E3). It
+   returns `None` without the section. Approve, re-approve with another profile and revoke wake; an unchanged approve does
+   not. Brief 7's admin requests call it, an approve only after its save (D16). Until brief 7 only tests call it.
+6. **Limits.** (a) The band fallback (the first waiting radio with a band) is not reached: every radio node has a band from
+   its M1 (D18 S2-03, E4 item 7); a mutation that ignores later radios survives the tests. The give-up's deadline while unregistered
+   matters only for timing: without it the orchestrator's next 250 ms tick (`ORCH_IDLE`) would run the give-up up to 250 ms
+   late, which no test pins. (b) D17's exit test (both radios of a torn-down AP reach `topo_synchronized` after one approve,
+   also with the first Renew lost): the unit tests cover the controller up to both credential-bearing M2s after a lost first
+   Renew and the end of the wake, not the following Topology exchange; the end-to-end run with a real agent is brief 8
+   (Docker). (c) Only the last answered M1 before the start is remembered: a delayed copy of an older exchange still counts
+   (Codex review 6 round 2; accepted, as 1905 does not deliver frames that late in practice). (d) E4 item 5 still treats an
+   M1 in `wsc_m2_sent` with the recorded nonce as a retransmission, so an upstream agent's renewed M1 received while its radio is in
+   `wsc_m2_sent` is dropped (a later M1, once the radio has left that state, or the 40 s cancel gives it another chance); left for the Stage 4 interop work (STATUS follow-up).
+
 ## Revision history
 
+- Erratum E6 (2026-12-04): D17's per-device retry and wake as implemented in `em-ctrl` (Stage 3 brief 6); L1 to L4, accepted by the user.
 - Erratum E5 (2026-12-04): D17's agent change as implemented in `em-agent` (Stage 3 brief 5); K1 to K4, items 5 and 6 from
   Codex review 5; K1 to K4 and item 5 accepted by the user.
 - Erratum E4 (2026-12-03): D5, D6 and D17's fresh-M1 rule as implemented in `em-ctrl` (Stage 3 brief 4); J1 to J6.

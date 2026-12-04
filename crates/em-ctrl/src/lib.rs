@@ -26,6 +26,7 @@ use em_utils::SortedVecMap;
 use crate::admission::Admissions;
 use crate::networks::Networks;
 use crate::rules::{CtrlNodes, CtrlRules};
+use crate::wake::Wake;
 
 mod actor;
 mod admission;
@@ -33,6 +34,7 @@ pub mod cli;
 mod networks;
 mod rules;
 mod s2;
+mod wake;
 
 pub use actor::{ActorError, CtrlConfig, run};
 
@@ -59,13 +61,6 @@ const ORCH_IDLE: Duration = Duration::from_millis(250);
 struct NodeDeadline {
     key: NodeKey,
     due: Instant,
-}
-
-/// A Renew retry episode of one radio: the Renews sent so far and when it started.
-#[derive(Debug, Clone, Copy)]
-struct RenewEpisode {
-    sent: u8,
-    started: Instant,
 }
 
 /// What the core does with each M2 it builds (0013 D3, D10).
@@ -132,7 +127,10 @@ type ProductionRandom = em_crypto::rand::OsRandom;
 #[derive(Debug)]
 struct SentM2 {
     ssids: Vec<Vec<u8>>,
+    /// The enrollee nonce of the M1 it answered.
     nonce: [u8; 16],
+    /// The CMDU message ID of the M1 it answered.
+    m1_mid: u16,
 }
 
 /// The controller's protocol state and peer models.
@@ -170,10 +168,8 @@ pub struct CtrlCore<R: RandomSource = ProductionRandom> {
     measure_now: fn() -> Instant,
     m2_handoff: M2Handoff,
     proto_deadlines: Vec<NodeDeadline>,
-    /// The current Renew retry episode of a radio (0014 D18 R1). A radio has an entry from
-    /// the cancel that started its episode, and the entry stays once the episode has sent
-    /// its five Renews. A move or an eviction removes it; no entry means no episode.
-    renew_counts: SortedVecMap<NodeKey, RenewEpisode>,
+    /// The Renew retry episode of each device (0014 D17, D18). No entry means no episode.
+    wakes: SortedVecMap<MacAddr, Wake>,
     orch_deadline: Option<Instant>,
     /// Frames produced by the current input, taken by its entry point.
     outbox: Vec<Frame>,
@@ -235,7 +231,7 @@ impl<R: RandomSource> CtrlCore<R> {
                 M2Handoff::Deliver
             },
             proto_deadlines: Vec::new(),
-            renew_counts: SortedVecMap::new(),
+            wakes: SortedVecMap::new(),
             orch_deadline: None,
             outbox: Vec::new(),
         }
@@ -331,7 +327,8 @@ impl<R: RandomSource> CtrlCore<R> {
     }
 
     /// Runs whatever is due at `now`: discovery timeouts, an orchestrator pass, then the
-    /// proto tick of each due radio node. While unregistered no proto tick runs.
+    /// proto tick of each due radio node and the due Renew episodes. Proto ticks and Renew
+    /// retries run only while registered. An episode's give-up runs in any case.
     pub fn tick(&mut self, now: Instant) -> Vec<Frame> {
         if let Some(admission) = &mut self.admission {
             admission.tick(now);
@@ -350,13 +347,14 @@ impl<R: RandomSource> CtrlCore<R> {
                 self.dispatch_proto_tick(key, now);
             }
         }
+        self.wake_tick(now);
         std::mem::take(&mut self.outbox)
     }
 
     /// The earliest instant at which [`Self::tick`] has work, if any.
     #[must_use]
     pub fn next_deadline(&self) -> Option<Instant> {
-        let proto = if self.registered {
+        let radio_work = if self.registered {
             self.proto_deadlines
                 .iter()
                 .map(|deadline| deadline.due)
@@ -365,10 +363,15 @@ impl<R: RandomSource> CtrlCore<R> {
             None
         };
         let admission = self.admission.as_ref().and_then(Admissions::next_deadline);
-        [self.orch_deadline, proto, admission]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            self.orch_deadline,
+            radio_work,
+            self.wake_deadline(),
+            admission,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     fn handle_search(&mut self, cmdu: &[u8], now: Instant) {
@@ -462,6 +465,7 @@ impl<R: RandomSource> CtrlCore<R> {
         };
         self.models.remove(&evicted);
         self.query_mids.remove(&evicted);
+        self.wakes.remove(&evicted);
         let radios = self.nodes.radios_of(evicted);
         for radio in &radios {
             self.remove_em_config_chain(*radio, now);
@@ -474,12 +478,11 @@ impl<R: RandomSource> CtrlCore<R> {
         tracing::info!(agent = %evicted, "peer model evicted, the table is full");
     }
 
-    /// Forgets the radio's proto deadline, Renew retry counter and last M2 record when a
-    /// radio moves to another agent or its agent is evicted. Neither is a cancel, so no
-    /// Renew is sent and no episode starts.
+    /// Forgets the radio's proto deadline, removes it from any Renew episode and forgets
+    /// its last M2 record when the radio moves to another agent or its agent is evicted.
     pub(crate) fn reset_radio_per_radio_state(&mut self, key: NodeKey) {
         self.proto_deadlines.retain(|deadline| deadline.key != key);
-        self.renew_counts.remove(&key);
+        self.wake_forget_radio(key);
         self.sent_m2.remove(&key);
     }
 
@@ -505,7 +508,7 @@ impl<R: RandomSource> CtrlCore<R> {
         for request in requests {
             match request {
                 RoleEffect::RestartProto(key) => self.restart_proto_deadline(key, now),
-                RoleEffect::Renew(key) => self.start_renew_episode(key, now),
+                RoleEffect::Renew(key) => self.start_wake_for_radio(key, now),
                 RoleEffect::CreateNode { .. } | RoleEffect::SetState(_, _) => {
                     unreachable!("node effects are applied by the role")
                 }
