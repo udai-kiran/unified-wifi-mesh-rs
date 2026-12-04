@@ -334,6 +334,11 @@ impl M1<'_> {
     pub const fn enrollee_mac(&self) -> MacAddr {
         self.enrollee_mac
     }
+    /// The Enrollee Nonce (N1). The controller compares it to tell a fresh M1 from a retransmission (0014 D17).
+    #[must_use]
+    pub const fn enrollee_nonce(&self) -> [u8; 16] {
+        self.n1
+    }
     /// Authentication flags from the received M1.
     #[must_use]
     pub const fn authentication_flags(&self) -> u16 {
@@ -1336,6 +1341,30 @@ mod tests {
             .unwrap();
         changed.extend_from_slice(&writer.into_bytes());
         changed
+    }
+
+    #[test]
+    fn m1_enrollee_nonce_is_stable_and_depends_on_the_seed() {
+        let (_, first, _, _) = setup();
+        let second = build_m1(
+            &params(),
+            &mut MsgIdCounter::new(),
+            &mut TestRandom(2),
+            &mut Session::new(),
+        )
+        .unwrap();
+
+        let nonce = parse_m1(&first).unwrap().enrollee_nonce();
+        let wire_nonce = attrs(wsc_payloads(&first)[0])
+            .into_iter()
+            .find_map(|attr| match attr {
+                WscAttribute::EnrolleeNonce(value) => Some(value),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(nonce, wire_nonce);
+        assert_eq!(parse_m1(&first).unwrap().enrollee_nonce(), nonce);
+        assert_ne!(parse_m1(&second).unwrap().enrollee_nonce(), nonce);
     }
 
     #[test]

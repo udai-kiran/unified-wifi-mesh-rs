@@ -53,8 +53,10 @@ tests use. The clock is read only for the M2 build timing (`build_us`).
 - **M1 routing** (`em_ctrl.cpp:1240-1270`). The radio ID in an AP-Autoconfiguration WSC
   message selects the node. The M1 is checked before anything changes (see M1 checks and
   eviction below). The sender needs a peer model (a Search made it), for a known radio too;
-  without one the M1 is dropped and logged. An existing node goes to `ctrl_wsc_m1_pending`
-  unless it is in `wsc_m2_sent`, where the M1 is ignored; a known radio of another agent is
+  without one the M1 is dropped and logged (with the `em-rs:Config` section it gets the stateless
+  Tear Down described under Admission gate). An existing node goes to `ctrl_wsc_m1_pending`
+  unless it is in `wsc_m2_sent`, where the M1 is ignored (with the `em-rs:Config` section, only an
+  identical retransmission is; see below); a known radio of another agent is
   moved (see M1 checks and eviction below). A new node records its agent's AL MAC and the
   band from the M1's RF Bands. The M1 is handled only in `ctrl_wsc_m1_pending`.
 - **M2.** `em_core::wsc::build_m2` builds one WSC TLV per haul from the rows, the frame is
@@ -74,7 +76,8 @@ tests use. The clock is read only for the M2 build timing (`build_us`).
 - **Topology Response.** Accepted while any radio of the agent is in `topo_sync_pending`;
   `em_core::topology::parse_response` checks every reported SSID against the list. Success
   moves every radio of the agent to `topo_synchronized`. An unknown SSID flags the
-  agent's first radio and is logged (`ssid mismatch`); the 120 s mismatch path is S3.
+  agent's first radio and is logged (`ssid mismatch`); the 120 s mismatch path is S3. With the
+  `em-rs:Config` section the flag is not set and the Response is rejected (see below, J6).
 - **40 s cancel.** A radio in `topo_sync_pending` more than 40 s into `em_config`, with no
   mismatch flagged, sets every radio of its agent `misconfigured`, starts a Renew retry
   episode for each (below) and cancels their `em_config` (`cancel_scoped`). A radio in
@@ -157,8 +160,9 @@ model order. The peer model is refreshed in the eviction order only after a succ
 - `intentional-difference:radio-owner-move`: an M1 for a known radio from another agent
   moves it in one step (owner, profile, band, mismatch cleared, the old `em_config` removed,
   `wsc_m1_pending`, `reset_radio_per_radio_state`; log `radio moved to another agent`).
-  Upstream sends M2 to the sender and Query and Renew to the first owner
-  (`em_configuration.cpp:483,959`). Any agent with a peer model can take a radio until
+  Upstream keeps the node and the first owner's data model (`em_ctrl.cpp:1248-1253`), so the M2
+  (`get_peer_mac()`, `em_configuration.cpp:4165`, `inc/em.h:721`) and the Query (`:959`) go to the
+  first owner. Any agent with a peer model can take a radio until
   Stage 3 (accepted risk R4).
 - `intentional-difference:mismatch-cleared-on-m1`: an accepted M1 clears `ssid_mismatch` on
   every radio of its agent.
@@ -173,7 +177,8 @@ model order. The peer model is refreshed in the eviction order only after a succ
 
 The gate is on only when the reset file has an `em-rs:Config` section: `main` loads it with
 `em_db::load_config_file`, `CtrlConfig::policy` carries it, and `CtrlCore::with_policy` turns it on
-(log line `admission gate admission_gate=true`). Without the section nothing below applies.
+(log line `admission gate admission_gate=true`). Without the section nothing below applies, except the
+band bullet at the end of the per-device section, which applies in both modes.
 
 - `src/admission.rs` is pure. `transition` is the D15 table (every other pair is `Invalid`).
   `Admissions` keeps the durable Approved, Rejected and AutoRejected entries in file order (names
@@ -182,19 +187,37 @@ The gate is on only when the reset file has an `em-rs:Config` section: `main` lo
   one cap of 256 on Approved plus Rejected (I10).
 - A routed Search from an unknown device makes it Discovered. Peer-model eviction skips Approved and
   Rejected devices; when only those remain, the Search is answered and no model is created.
-- The M1 gate: Approved gets M2 (still the global list until brief 4); Rejected, Discovered,
+- The M1 gate: Approved gets M2 from its device profile (below); Rejected, Discovered,
   AutoRejected and unknown devices get one Tear Down, logged `device rejected` or
   `device pending approval` (I11). A non-admitted device with a peer model, naming a radio it already
   has or a new one while under the radio cap, goes through the normal radio flow with zero BSSs and reaches
   `topo_synchronized` (I15, 0005 A2: our agent lists the radio as an interface; the controller
   tolerates agents that send none).
-- `intentional-difference:admission-gate`: every valid M1 is answered, except, until brief 4, an M1
-  for the sender's radio in `wsc_m2_sent` (still ignored, the S2 rule). An M1 from a sender without a
-  peer model (upstream drops it, `em_ctrl.cpp:1254-1257`), at the four-radio cap naming a new radio, or (non-admitted)
+- `intentional-difference:admission-gate`: every valid M1 is answered, except the owner's identical
+  retransmission for its radio in `wsc_m2_sent` and an M1 with no BSS capacity (E4 items 5 and 6). An M1 from a sender without a
+  peer model (upstream drops it when the radio is new, `em_ctrl.cpp:1254-1257`, and handles it with the
+  existing node's model when the radio is known, `:1248-1253`), at the four-radio cap naming a new radio, or (non-admitted)
   naming another agent's radio gets a Tear Down built from the M1 alone, logged with its reason, and
   changes no controller state, so that radio does not enter topology synchronization; the device's
   other radios are unaffected (I12, E3 item 7).
   Only an admitted device's M1 refreshes its model in the eviction order (I13).
+- Per-device M2 and Topology check (0014 D5, D6, D17, erratum E4), with the section only:
+  - `per-device-m2-selection`: an admitted device gets its profile's rows for the M1 band, in list
+    order, up to the radio's BSS capacity; no rows (or a band outside 2.4/5/6 GHz) gives a Tear Down.
+  - Per radio, the SSIDs the last M2 carried and the answered M1's nonce are recorded.
+  - `topology-ssid-per-device`: each reported radio with a BSS must be the agent's and each SSID in the
+    AP Operational BSS TLV must have been sent to that radio (the BSS Configuration Report is not checked, as upstream); a configured BSS missing from the report is not a mismatch.
+  - `topology-response-mid`: a Response must answer a Query sent since the agent's last M2 (the last
+    64 MIDs are kept); others are ignored. A move clears the old owner's MIDs.
+  - `topology-mismatch-not-latched`: a mismatch rejects the Response without setting the mismatch flag,
+    so the next Query or the 40 s cancel recovers (J6). Limits in E4: steady unrelated traffic can postpone
+    the cancel, a Renew answered with a fresh M1 starts a new episode, an earlier conforming report on a kept
+    MID still completes sync, and after the 16-bit MID counter wraps a very late Response can match a reused MID.
+  - `fresh-m1-supersedes`: an M1 for a radio in `wsc_m2_sent` with a new nonce restarts the exchange;
+    an identical retransmission is still ignored.
+- The radio's band follows every M1 answered through the radio flow (not a stateless Tear Down), as upstream (E4 item 7). RF Bands 60 GHz is kept as 60 GHz
+  where upstream maps it to 6 GHz (`intentional-difference:rf-band-60-ghz-kept`, as node creation already did;
+  `ba4180b:src/em/config/em_configuration.cpp:390-402`, `ba4180b:inc/em_base.h:153-157`).
 - Not yet: the save of AutoRejected entries (brief 7), the wake (brief 6), admin requests (brief 7).
 
 ## Running (note 0012 D7, D9)

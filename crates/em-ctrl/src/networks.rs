@@ -15,6 +15,19 @@ struct Row {
     authentication_type: u16,
 }
 
+impl Row {
+    fn view(&self) -> NetworkSsid<'_> {
+        NetworkSsid {
+            enabled: self.info.enable,
+            ssid: self.info.ssid.as_bytes(),
+            network_key: self.info.pass_phrase.expose().as_bytes(),
+            bands: &self.bands,
+            haul_types: &self.haul_types,
+            authentication_type: self.authentication_type,
+        }
+    }
+}
+
 /// The rows in `NetworkSSIDList` order.
 #[derive(Debug, Default)]
 pub(crate) struct Networks {
@@ -52,16 +65,15 @@ impl Networks {
 
     /// The rows as the M2 builder takes them. Passphrases are borrowed, not copied.
     pub(crate) fn views(&self) -> Vec<NetworkSsid<'_>> {
-        self.rows
+        self.rows.iter().map(Row::view).collect()
+    }
+
+    /// The selected rows in profile order, skipping indexes outside the network list.
+    pub(crate) fn views_of(&self, indexes: &[usize]) -> Vec<NetworkSsid<'_>> {
+        indexes
             .iter()
-            .map(|row| NetworkSsid {
-                enabled: row.info.enable,
-                ssid: row.info.ssid.as_bytes(),
-                network_key: row.info.pass_phrase.expose().as_bytes(),
-                bands: &row.bands,
-                haul_types: &row.haul_types,
-                authentication_type: row.authentication_type,
-            })
+            .filter_map(|&index| self.rows.get(index))
+            .map(Row::view)
             .collect()
     }
 

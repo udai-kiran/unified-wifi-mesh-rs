@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | **Accepted** (2026-11-22, user), rev 8 after two rounds of pre-implementation review. Open choices 3 and 6 wait for the Stage 1 result; the 0012 D9 amendment is conditional on Phase C. Phase A in progress: D2 to D4 implemented in `em-db` (erratum E2, 2026-12-03); D5 in `em-core`; D14 and D15 in `em-ctrl` (erratum E3) |
+| Status | **Accepted** (2026-11-22, user), rev 8 after two rounds of pre-implementation review. Open choices 3 and 6 wait for the Stage 1 result; the 0012 D9 amendment is conditional on Phase C. Phase A in progress: D2 to D4 implemented in `em-db` (erratum E2, 2026-12-03); D5 in `em-core`; D14 and D15 in `em-ctrl` (erratum E3); D5 selection, D6 and D17's fresh-M1 rule in `em-ctrl` (erratum E4) |
 | Date | 2026-11-22 |
 | Upstream | `rdkcentral/unified-wifi-mesh` @ `ba4180ba36748629f10c20babc4320dd69c9db4f` |
 | 1905 layer | `rdkcentral/ieee1905-rs` @ `a6443225db82f7e8aed1c29644d2ed0b947b4d6e` |
@@ -701,8 +701,74 @@ Until slice S7, a wired deployment needs an isolated management VLAN or MACsec (
      get the Tear Down and nothing else. The upstream drop cited for I12 is the no-model case; the cap and
      other-agent cases are port rules (S2-06, `radio-cap-per-agent`).
 
+### E4 (2026-12-03): D5, D6 and D17's fresh-M1 rule as implemented in `em-ctrl` (Stage 3 brief 4)
+
+All of this applies only with the `em-rs:Config` section present; without it the controller behaves as before, except item 7
+(the band), which is a parity fix for both modes.
+
+1. **Selection (D5).** An admitted device gets `build_m2_in_list_order` over its device profile's rows for the M1's band.
+   Tag `per-device-m2-selection`. **J1:** an M1 band other than 2.4, 5 or 6 GHz has no profile list, so the device gets
+   one Tear Down M2 through the normal radio flow, as for a band its profile leaves empty.
+2. **The record of the last M2 (D6).** Per radio, the controller keeps the SSIDs the last M2 carried and the enrollee
+   nonce of the M1 it answered. **J2:** the record is replaced on every M2 the radio flow hands over, a Tear Down
+   included (no SSIDs), so a refused device in the normal flow has a record; a stateless Tear Down (E3 item 3) records
+   nothing. A move or an eviction removes the radio's record.
+3. **Per-radio Topology check (D6).** The Response is still parsed against the whole `NetworkSSIDList` (an SSID outside
+   it is a mismatch, as before). Then each reported radio must be one of the agent's radios ("unknown radio") and each
+   SSID reported in the AP Operational BSS TLV (the BSS Configuration Report is not checked, as upstream,
+   `ba4180b:src/em/config/em_configuration.cpp:2164-2167`), one trailing NUL stripped, must be in that radio's record ("SSID not sent to this radio"); no record
+   allows no SSID. A configured BSS missing from the report is not a mismatch. **J5:** a reported radio with no BSS is
+   not checked, so a radio that is not the agent's is a mismatch only when it reports a BSS (D6 says "an unknown RUID is
+   a mismatch"; a radio refused with a stateless Tear Down at the radio cap is reported with no BSS, and a flagged
+   mismatch stops both the Query and the 40 s cancel until the S3 mismatch path exists). Tag `topology-ssid-per-device`.
+   **J6:** with the section, a mismatch is not latched. The Response is rejected (logged at warn) and the radios stay in
+   `topo_sync_pending`, so the next proto tick sends a new Query, and a mismatch that persists ends in the 40 s cancel
+   and Renew like any sync that does not complete. Upstream sets the agent's mismatch flag
+   (`em_configuration.cpp:2477`) and runs its 10 s Query / 120 s mismatch path, which the port defers to S3
+   (`ssid-mismatch-path-deferred`); the latch without that path stops both the Query and the 40 s cancel, so any
+   mismatch would wedge the device. Without the section the flag is still set. Tag `topology-mismatch-not-latched`.
+   **Limits of J6** (Codex round 3; both kept): (a) a Query goes out every second while the device's radios wait, as
+   for a device that never answers; the 40 s cancel runs on the orchestrator's timer pass, which any event pass
+   postpones by 250 ms (`ORCH_IDLE`, as before this brief), so steady unrelated traffic under 250 ms apart can delay
+   the cancel, and a device that answers each Renew with a fresh M1 and the same mismatch starts a new episode each
+   time; (b) any MID kept since the last M2 is eligible (D6), so an earlier conforming report that arrives after a
+   later mismatching one still completes synchronization, as it would have cleared the latch before. (c) the controller's
+   MID counter is 16 bits, skips zero and is shared, so a value repeats after 65,535 allocations (failed builds also
+   use one, so fewer CMDUs may go out), and a Response delayed that long can match a reused MID
+   kept for the same agent (Codex round 4; kept, as for any MID-matched exchange).
+4. **Query MIDs (D6).** Per agent, the MIDs of the Topology Queries sent since its last M2. **J3:** at most 64, the
+   oldest dropped when full. A Response whose MID is not in the set is ignored, logged at info, before parsing; its
+   sender's peer model is still refreshed, as for any Response (D18 R3). Any M2 the radio flow hands over to the agent
+   clears the set, a Tear Down included; a stateless Tear Down does not; an eviction removes it, and so does a move for
+   the radio's old owner (its outstanding Queries covered the moved radio). Tag `topology-response-mid`. **Limit:** the
+   Query is per device and goes out only when every radio of the device waits for it (upstream,
+   `em_configuration.cpp:6881-6910`), so after an M2 to one radio while another is `topo_synchronized` no new Query is
+   sent and the radio waits for the 40 s cancel and Renew. Before this brief a late Response to an earlier Query could
+   still complete it; the cleared MID set now ignores that Response, so the 40 s cancel is newly required in that case.
+   Until D17's Renew on every radio (brief 5), the agent re-runs only the first radio of the Renew's band, so two radios
+   on one band may still not both synchronize; brief 5 re-runs all radios together.
+5. **A fresh M1 supersedes (D17).** An owner's M1 for its radio in `wsc_m2_sent` is ignored only when the radio's
+   record holds the same enrollee nonce (an identical retransmission). **J4:** with a different nonce, or with no
+   record (defensive: every radio-flow hand-off records, and a move or eviction leaves `wsc_m2_sent`, so no tested
+   path reaches it), it goes through the normal flow: gate and selection, the old `em_config` chain removed after the hand-off,
+   mismatch flags cleared, a new record, the Query MIDs cleared. Upstream handles an M1 only in `wsc_m1_pending`
+   (`ba4180b:src/em/config/em_configuration.cpp:6553-6556`). Tag `fresh-m1-supersedes`.
+6. **E3 superseded in part.** E3 item 5's "Admitted devices still get the global list (`build_m2`) until brief 4" and
+   E3 item 7's exception for an M1 in `wsc_m2_sent` no longer hold: with the section present every valid M1 is answered,
+   except the owner's identical retransmission for its radio in `wsc_m2_sent`, and an M1 advertising no BSS capacity
+   (`max_bss` 0), for which no M2, not even a Tear Down, can be built (logged, as before).
+7. **The band follows every answered M1.** The radio's band is set from the M1 on every M1 answered through the radio
+   flow (a stateless Tear Down changes no node), not only when the radio is created or moved, as upstream (`em_configuration.cpp:4742-4747`), so a Renew uses the band last answered.
+   This also applies without the section. One exception, kept from node creation at HEAD: RF Bands 60 GHz (`0x04`) is
+   stored as 60 GHz, where upstream's `translate_from_rfband_to_band` maps it to 6 GHz
+   (`ba4180b:src/em/config/em_configuration.cpp:390-402`, `ba4180b:inc/em_base.h:153-157`), so a Renew after a 60 GHz M1
+   carries 60 GHz. Tag `intentional-difference:rf-band-60-ghz-kept` (Codex round 4).
+8. **Empty selection.** When no row qualifies, one Tear Down M2 is sent where upstream sends no M2
+   (`em_configuration.cpp:4223-4226`), as for the admission gate (E3).
+
 ## Revision history
 
+- Erratum E4 (2026-12-03): D5, D6 and D17's fresh-M1 rule as implemented in `em-ctrl` (Stage 3 brief 4); J1 to J6.
 - Erratum E3 (2026-12-03): D14 and D15 as implemented in `em-ctrl` (Stage 3 brief 3); I10 to I15, I15 decided by the
   user.
 - Erratum E2 (2026-12-03): D3 and D4 as implemented in `em-db` (Stage 3 brief 1); interpretations I1 to I9 accepted by
