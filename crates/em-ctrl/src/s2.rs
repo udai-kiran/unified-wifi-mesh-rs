@@ -3,19 +3,23 @@
 //! The controller's handling of an M1, a Topology Response and the `em_config` proto
 //! tick (note 0013 D3, D7).
 
+use std::collections::VecDeque;
 use std::time::Instant;
 
 use em_cmd::{Command, CommandType, EmConfig, NodeKey, NodeKind};
 use em_core::wsc::{self, ControllerEffect, Identity};
 use em_core::{CtrlState, Node, configuration, topology};
 use em_crypto::rand::RandomSource;
+use em_db::Band;
 use em_msg::{CmduHeader, TlvIter, readers, validate};
 use em_orch::OrchRole;
-use em_types::{MacAddr, ProfileType, TlvType};
+use em_types::{FreqBand, MacAddr, ProfileType, TlvType};
 
 use crate::admission::Gate;
 use crate::rules::RadioLink;
-use crate::{CtrlCore, EM_MAX_RADIO_PER_AGENT, Frame, M2Handoff, RenewEpisode};
+use crate::{
+    CtrlCore, EM_MAX_RADIO_PER_AGENT, Frame, M2Handoff, MAX_QUERY_MIDS, RenewEpisode, SentM2,
+};
 
 /// The Renews one retry episode sends, the first included (`EM_MAX_RENEW_TX_THRESH`,
 /// `inc/em_base.h:115`).
@@ -25,6 +29,8 @@ const MAX_RENEW_TX: u8 = 5;
 struct BuiltM2 {
     output: wsc::M2Output,
     build_us: u128,
+    ssids: Option<Vec<Vec<u8>>>,
+    nonce: [u8; 16],
 }
 
 impl<R: RandomSource> CtrlCore<R> {
@@ -53,13 +59,14 @@ impl<R: RandomSource> CtrlCore<R> {
     /// The order is: parse it; the routing RUID must equal the RUID of AP Radio Basic
     /// Capabilities; the sender must have a peer model to change any radio state, also for
     /// a known radio; a new radio or a move must leave the sender within
-    /// [`EM_MAX_RADIO_PER_AGENT`] radios; the owner's
-    /// M1 in `wsc_m2_sent` is ignored (nothing changes, model order included); the M2 is
-    /// built and validated. A failed check or a failed build logs one line and returns with
-    /// no change to any node, link, owner, mismatch flag, chain, deadline, retry counter, age
-    /// or state, and does not refresh the sender's peer model in the eviction order. Only
-    /// then does the radio change, and the M2 is handed over (the test-only hand-off failure
-    /// comes after the changes).
+    /// [`EM_MAX_RADIO_PER_AGENT`] radios; the owner's M1 in `wsc_m2_sent` is ignored if
+    /// the gate is off or the nonce matches the last answered M1. With the gate on, a
+    /// different nonce or a missing record lets the M1 supersede the exchange (0014 D17).
+    /// The M2 is then built and validated. A failed check or a failed build logs one line
+    /// and returns with no change to any node, link, owner, mismatch flag, chain, deadline,
+    /// retry counter, age or state, and does not refresh the sender's peer model in the
+    /// eviction order. Only then does the radio change, and the M2 is handed over (the
+    /// test-only hand-off failure comes after the changes).
     /// With the admission gate on, a valid M1 gets a Tear Down without changing radio
     /// state if the sender has no peer model, is at the radio cap for a new radio, or
     /// is not admitted and requests another agent's radio (0014 D14).
@@ -103,9 +110,10 @@ impl<R: RandomSource> CtrlCore<R> {
             .map(|admission| admission.gate(remote));
         let gate_reason = gate.and_then(gate_tear_down_reason);
         // intentional-difference:admission-gate: upstream drops an M1 from an agent without a data model
-        // (ba4180b:src/ctrl/em_ctrl.cpp:1254-1257); with em-rs:Config every valid M1 is answered (until
-        // brief 4, except one for the sender's radio in wsc_m2_sent), a non-admitted device only with
-        // Tear Down (0014 D14, E3 items 3 and 7).
+        // when the radio is new (ba4180b:src/ctrl/em_ctrl.cpp:1254-1257; a known radio is handled with
+        // its existing node's model, :1248-1253); with em-rs:Config a valid M1 is answered,
+        // except for an identical retransmission on the sender's radio in wsc_m2_sent.
+        // A non-admitted device is answered only with Tear Down (0014 D14, E3 items 3 and 7).
         let Some(peer) = self.models.get(&remote) else {
             if gate.is_some() {
                 self.answer_tear_down_without_state(
@@ -145,13 +153,16 @@ impl<R: RandomSource> CtrlCore<R> {
             return;
         }
         if owner == Some(remote) && self.nodes.state(key) == Some(CtrlState::WscM2Sent) {
-            // A known radio in `wsc_m2_sent` keeps its state and ignores the M1. The rule
-            // sits after the checks above, so a bad M1 never reaches it, and it applies to
-            // the owner only: a move supersedes the owner's exchange. Nothing is built and
-            // nothing changes, model order included: an ignored M1 may be one that could not
-            // be answered, so only an M1 whose M2 was built refreshes the model (R3).
-            tracing::info!(radio = %key.mac, "M1 ignored: the M2 was sent already");
-            return;
+            // intentional-difference:fresh-m1-supersedes
+            // Upstream ignores any M1 in wsc_m2_sent (ba4180b:src/em/config/em_configuration.cpp:6553-6556).
+            // With the gate on, only a matching recorded nonce marks an owner's M1 as a
+            // retransmission. An ignored M1 leaves the radio and model order alone (R3).
+            let sent = self.sent_m2.get(&key);
+            if self.admission.is_none() || sent.is_some_and(|m2| m2.nonce == m1.enrollee_nonce()) {
+                tracing::info!(radio = %key.mac, "M1 ignored: the M2 was sent already");
+                return;
+            }
+            tracing::info!(radio = %key.mac, "fresh M1 supersedes the M2 exchange");
         }
         // intentional-difference:m1-validated-before-state
         // The M2 does not read node state (`wsc::build_m2` takes the M1, the identity, the
@@ -181,6 +192,11 @@ impl<R: RandomSource> CtrlCore<R> {
         }
         if let Some(node) = self.nodes.table.get_mut(key) {
             node.state = CtrlState::WscM1Pending;
+            // Upstream sets the radio band from the RF Bands attribute on every handled M1
+            // (ba4180b:src/em/config/em_configuration.cpp:4742-4747).
+            // intentional-difference:rf-band-60-ghz-kept: RF Bands 0x04 (60 GHz) is stored as 60 GHz, as node creation
+            // already did; upstream maps it to 6 GHz (ba4180b:src/em/config/em_configuration.cpp:390-402, ba4180b:inc/em_base.h:153-157).
+            node.band = Some(m1.band());
         }
         self.reset_agent_em_config_age(remote, now);
         self.answer_m1(key, remote, built, gate_reason, now);
@@ -225,11 +241,15 @@ impl<R: RandomSource> CtrlCore<R> {
 
     /// Hands a known radio to the agent that sent the M1, in one step (S2-06).
     ///
-    /// intentional-difference:radio-owner-move. Upstream sends M2 to the M1's sender but
-    /// Topology Query and Renew to the first owner's data model
-    /// (`em_configuration.cpp:483,959`); here the owner, profile and band follow the M1, the
+    /// intentional-difference:radio-owner-move. Upstream keeps the existing node and its first
+    /// owner's data model (`ba4180b:src/ctrl/em_ctrl.cpp:1248-1253`), so the M2 (destination
+    /// `get_peer_mac()`, `ba4180b:src/em/config/em_configuration.cpp:4165`,
+    /// `ba4180b:inc/em.h:721`) and the Topology Query (`em_configuration.cpp:959`) go to the
+    /// first owner's AL MAC; here the owner, profile and band follow the M1, the
     /// old owner's `em_config` for the radio is removed, and the per-radio state restarts.
     /// With the admission gate on, only an admitted agent can take a radio over (0014 D14).
+    /// A gated move also clears the old owner's Query MIDs because those Queries covered
+    /// the configuration that included this radio (0014 D6, erratum E4 item 4).
     fn move_radio(
         &mut self,
         key: NodeKey,
@@ -239,6 +259,11 @@ impl<R: RandomSource> CtrlCore<R> {
         now: Instant,
     ) {
         let old_owner = self.nodes.links.get(&key).map(|link| link.agent_al);
+        if self.admission.is_some() {
+            if let Some(old_owner) = old_owner {
+                self.query_mids.remove(&old_owner);
+            }
+        }
         self.remove_em_config_chain(key, now);
         if let Some(node) = self.nodes.table.get_mut(key) {
             node.profile = profile;
@@ -264,25 +289,61 @@ impl<R: RandomSource> CtrlCore<R> {
 
     /// Builds M2 and validates it (profile 3), without touching any node. `None` after one
     /// warn line when it cannot be built or fails validation.
+    ///
+    /// intentional-difference:per-device-m2-selection. With the admission gate on, an
+    /// admitted agent gets its profile's rows for the M1 band, in list order (0014 D5).
+    /// Upstream selects by haul index from one global list
+    /// (`ba4180b:src/em/config/em_configuration.cpp:4205-4221`).
+    /// When no row qualifies, the port sends one Tear Down M2 while upstream sends no M2
+    /// (`ba4180b:src/em/config/em_configuration.cpp:4223-4226`).
     fn build_m2_for(&mut self, m1: &wsc::M1<'_>, gate: Option<Gate>) -> Option<BuiltM2> {
         let identity = self.identity();
         let rows = match gate {
-            Some(Gate::Pending | Gate::Rejected) => None,
-            None | Some(Gate::Admitted { .. }) => Some(self.networks.views()),
+            Some(Gate::Admitted { profile }) => {
+                let indexes = self
+                    .profiles
+                    .get(profile)
+                    .zip(profile_band(m1.band()))
+                    .map_or(&[][..], |((_, profile), band)| profile.rows(band));
+                self.networks.views_of(indexes)
+            }
+            Some(Gate::Pending | Gate::Rejected) => Vec::new(),
+            None => self.networks.views(),
         };
         // The build runs on the loop task: its time is the loop's stall for the DH key
         // generation, the shared secret, the KDF and the AES encryptions (0013 D9).
         let started = (self.measure_now)();
-        let built = if let Some(rows) = rows {
-            wsc::build_m2(m1, &identity, &rows, &mut self.msg_ids, &mut self.random)
-        } else {
-            wsc::build_tear_down_m2(m1, &identity, &mut self.msg_ids, &mut self.random)
+        let built = match gate {
+            Some(Gate::Admitted { .. }) => wsc::build_m2_in_list_order(
+                m1,
+                &identity,
+                &rows,
+                &mut self.msg_ids,
+                &mut self.random,
+            ),
+            Some(Gate::Pending | Gate::Rejected) => {
+                wsc::build_tear_down_m2(m1, &identity, &mut self.msg_ids, &mut self.random)
+            }
+            None => wsc::build_m2(m1, &identity, &rows, &mut self.msg_ids, &mut self.random),
         };
         let build_us = (self.measure_now)()
             .saturating_duration_since(started)
             .as_micros();
         let output = checked_m2(m1.radio(), built)?;
-        Some(BuiltM2 { output, build_us })
+        // The builder reports positions in the views, which already resolve the profile indexes.
+        let ssids = gate.map(|_| {
+            output
+                .sent_rows
+                .iter()
+                .filter_map(|&index| rows.get(index).map(|row| row.ssid.to_vec()))
+                .collect()
+        });
+        Some(BuiltM2 {
+            output,
+            build_us,
+            ssids,
+            nonce: m1.enrollee_nonce(),
+        })
     }
 
     /// Answers from M1 alone when admission is enabled and the radio flow is refused (0014 D14).
@@ -317,13 +378,22 @@ impl<R: RandomSource> CtrlCore<R> {
         gate_reason: Option<&'static str>,
         now: Instant,
     ) {
-        let BuiltM2 { output, build_us } = built;
+        let BuiltM2 {
+            output,
+            build_us,
+            ssids,
+            nonce,
+        } = built;
         let mid = CmduHeader::parse(&output.cmdu).map_or(0, |(header, _)| header.msg_id);
         let m2_count = count_wsc_tlvs(&output.cmdu);
         let effects = output.post_handoff_effects(remote);
         if !self.hand_off_m2(remote, output.cmdu) {
-            tracing::warn!(radio = %key.mac, "M2 hand-off failed, no state change");
+            tracing::warn!(radio = %key.mac, "M2 hand-off failed; the M2's outputs are not applied");
             return;
+        }
+        if let Some(ssids) = ssids {
+            self.sent_m2.insert(key, SentM2 { ssids, nonce });
+            self.query_mids.remove(&remote);
         }
         tracing::info!(radio = %key.mac, mid, m2s = m2_count, build_us, "M2 sent");
         if let Some(reason) = gate_reason {
@@ -511,10 +581,24 @@ impl<R: RandomSource> CtrlCore<R> {
         match topology::build_query(&mut self.msg_ids) {
             Ok(cmdu) => {
                 tracing::info!(agent = %link.agent_al, radio = %key.mac, "Topology Query sent");
+                let mid = self
+                    .admission
+                    .as_ref()
+                    .and_then(|_| CmduHeader::parse(&cmdu).ok())
+                    .map(|(header, _)| header.msg_id);
                 self.outbox.push(Frame {
                     remote: link.agent_al,
                     cmdu,
                 });
+                if let Some(mid) = mid {
+                    let mids = self
+                        .query_mids
+                        .get_or_insert_with(link.agent_al, VecDeque::new);
+                    if mids.len() == MAX_QUERY_MIDS {
+                        mids.pop_front();
+                    }
+                    mids.push_back(mid);
+                }
             }
             Err(error) => tracing::warn!(%error, "Topology Query could not be built"),
         }
@@ -522,7 +606,20 @@ impl<R: RandomSource> CtrlCore<R> {
 
     /// A Topology Response: accepted while any radio of the agent waits for it
     /// (`em_configuration.cpp:6597-6632`). Success moves every radio of the agent to
-    /// `topo_synchronized`; an unknown SSID flags a mismatch.
+    /// `topo_synchronized`. Without the admission gate an unknown SSID flags a mismatch.
+    ///
+    /// intentional-difference:topology-response-mid. With the admission gate on, the
+    /// Response must answer a Query sent since the agent's last M2 (0014 D6). Upstream
+    /// accepts any Response while a radio waits
+    /// (`ba4180b:src/em/config/em_configuration.cpp:6597-6632`).
+    ///
+    /// intentional-difference:topology-mismatch-not-latched. Upstream flags the radio
+    /// (`ba4180b:src/em/config/em_configuration.cpp:2477`) and leaves the agent to its
+    /// 10 s Query / 120 s mismatch path (`ba4180b:src/orch/em_orch_ctrl.cpp:95-144`),
+    /// which the port defers to S3
+    /// (`ssid-mismatch-path-deferred`). With the `em-rs:Config` section (0014 E4 J6),
+    /// the controller rejects the Response and continues normal sync recovery with the
+    /// next Query or the 40 s `em_config` cancel.
     pub(crate) fn handle_topology_response(&mut self, remote: MacAddr, cmdu: &[u8], now: Instant) {
         self.touch_model(remote);
         let radios = self.nodes.radios_of(remote);
@@ -533,10 +630,34 @@ impl<R: RandomSource> CtrlCore<R> {
             tracing::debug!(%remote, "Topology Response ignored: no radio of this agent waits");
             return;
         }
+        if let Some((header, _)) = self
+            .admission
+            .as_ref()
+            .and_then(|_| CmduHeader::parse(cmdu).ok())
+        {
+            let mid = header.msg_id;
+            if !self
+                .query_mids
+                .get(&remote)
+                .is_some_and(|mids| mids.contains(&mid))
+            {
+                tracing::info!(
+                    agent = %remote,
+                    mid,
+                    "Topology Response ignored: it answers no Query sent since the last M2"
+                );
+                return;
+            }
+        }
         let ssids = self.networks.ssids();
-        let result = topology::parse_response(cmdu, &ssids, 3).map(|_| ());
+        let result = topology::parse_response(cmdu, &ssids, 3);
+        let mismatch = result
+            .as_ref()
+            .ok()
+            .filter(|_| self.admission.is_some())
+            .and_then(|response| self.topology_radio_mismatch(&radios, response));
         match result {
-            Ok(()) => {
+            Ok(_) if mismatch.is_none() => {
                 tracing::info!(agent = %remote, "Topology Response handled");
                 for radio in radios {
                     if let Some(node) = self.nodes.table.get_mut(radio) {
@@ -549,7 +670,15 @@ impl<R: RandomSource> CtrlCore<R> {
                 }
                 self.run_event_pass(now);
             }
-            Err(topology::Error::SsidMismatch) => {
+            Ok(_) | Err(topology::Error::SsidMismatch) => {
+                if self.admission.is_some() {
+                    if let Some((radio, reason)) = mismatch {
+                        tracing::warn!(agent = %remote, %radio, reason, "Topology Response rejected: ssid mismatch");
+                    } else {
+                        tracing::warn!(agent = %remote, "Topology Response rejected: ssid mismatch");
+                    }
+                    return;
+                }
                 // Upstream flags the radio that handled the response; the first radio
                 // sent the Query.
                 if let Some(link) = radios
@@ -564,6 +693,41 @@ impl<R: RandomSource> CtrlCore<R> {
                 tracing::warn!(agent = %remote, %error, "Topology Response rejected");
             }
         }
+    }
+
+    /// intentional-difference:topology-ssid-per-device. With the admission gate on,
+    /// each reported radio with a BSS must belong to the agent, and each reported SSID
+    /// must have been sent to that radio in its last M2 (0014 D6). Radios with no BSS
+    /// are skipped (0014 E4 J5). Upstream checks every SSID
+    /// against the whole list with `dm->is_ssid_match`
+    /// (`ba4180b:src/em/config/em_configuration.cpp:2270-2286`).
+    /// It looks up or creates each BSS under the reported RUID without checking that
+    /// the radio belongs to the agent (`ba4180b:src/em/config/em_configuration.cpp:2249-2262`).
+    fn topology_radio_mismatch(
+        &self,
+        radios: &[NodeKey],
+        response: &topology::Response<'_>,
+    ) -> Option<(MacAddr, &'static str)> {
+        for radio in &response.operational_bss.radios {
+            if radio.bsses.is_empty() {
+                continue;
+            }
+            let key = NodeKey {
+                mac: radio.ruid,
+                kind: NodeKind::Radio,
+            };
+            if !radios.contains(&key) {
+                return Some((radio.ruid, "unknown radio"));
+            }
+            let sent = self.sent_m2.get(&key);
+            for bss in &radio.bsses {
+                let ssid = bss.ssid.strip_suffix(&[0]).unwrap_or(bss.ssid);
+                if !sent.is_some_and(|record| record.ssids.iter().any(|row| row == ssid)) {
+                    return Some((radio.ruid, "SSID not sent to this radio"));
+                }
+            }
+        }
+        None
     }
 
     /// Sends one AP-Autoconfiguration Renew for a radio (`em_configuration.cpp:850-926`).
@@ -608,6 +772,16 @@ fn checked_m2(radio: MacAddr, built: Result<wsc::M2Output, wsc::Error>) -> Optio
         return None;
     }
     Some(output)
+}
+
+/// Maps the M1 band to a device profile's band list (0014 D5).
+fn profile_band(band: FreqBand) -> Option<Band> {
+    match band {
+        FreqBand::BAND_2_4_GHZ => Some(Band::Ghz2_4),
+        FreqBand::BAND_5_GHZ => Some(Band::Ghz5),
+        FreqBand::BAND_6_GHZ => Some(Band::Ghz6),
+        _ => None,
+    }
 }
 
 /// Records the admission decision that caused a Tear Down (0014 D15).

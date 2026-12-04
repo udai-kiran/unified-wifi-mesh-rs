@@ -40,6 +40,9 @@ pub use actor::{ActorError, CtrlConfig, run};
 /// the map in memory and persists nothing (0012 D3, 0013 D2).
 const MAX_PEER_MODELS: usize = 256;
 
+/// The most Topology Query MIDs retained per agent since its last M2 (0014 D6).
+const MAX_QUERY_MIDS: usize = 64;
+
 /// The most radios one agent may have (`EM_MAX_RADIO_PER_AGENT`, `inc/em_base.h:90`).
 const EM_MAX_RADIO_PER_AGENT: usize = 4;
 
@@ -126,6 +129,12 @@ pub struct PeerModel {
 )]
 type ProductionRandom = em_crypto::rand::OsRandom;
 
+#[derive(Debug)]
+struct SentM2 {
+    ssids: Vec<Vec<u8>>,
+    nonce: [u8; 16],
+}
+
 /// The controller's protocol state and peer models.
 pub struct CtrlCore<R: RandomSource = ProductionRandom> {
     orch: Orchestrator<CtrlRules>,
@@ -145,12 +154,17 @@ pub struct CtrlCore<R: RandomSource = ProductionRandom> {
     /// The admission gate; `None` when the reset file has no `em-rs:Config` section, in which case
     /// there is no gate (0014 D14).
     admission: Option<Admissions>,
-    /// The device profiles, in file order; the per-device M2 selection uses them (Stage 3 brief 4).
-    #[allow(
-        dead_code,
-        reason = "read by the per-device M2 selection, Stage 3 brief 4"
-    )]
+    /// The device profiles in file order, used by the per-device M2 selection (0014 D5).
     profiles: Vec<(String, em_db::DeviceProfile)>,
+    /// With the admission gate on, the SSIDs the last M2 to each radio carried and the M1 nonce
+    /// it answered (0014 D6, D17). Replaced on every M2 the radio flow hands over, Tear Down
+    /// included (no SSIDs). Removed when the radio moves or its agent is evicted.
+    sent_m2: SortedVecMap<NodeKey, SentM2>,
+    /// With the admission gate on, the MIDs of the Topology Queries sent to each agent
+    /// since its last M2, oldest first, at most [`MAX_QUERY_MIDS`]; the oldest is dropped
+    /// when full. A new M2 to any radio of the agent clears it; an eviction removes it
+    /// (0014 D6).
+    query_mids: SortedVecMap<MacAddr, VecDeque<u16>>,
     random: R,
     /// The clock for the M2 build timing; a fixed one makes replays repeatable.
     measure_now: fn() -> Instant,
@@ -211,6 +225,8 @@ impl<R: RandomSource> CtrlCore<R> {
             networks: Networks::new(networks),
             admission: None,
             profiles: Vec::new(),
+            sent_m2: SortedVecMap::new(),
+            query_mids: SortedVecMap::new(),
             random,
             measure_now,
             m2_handoff: if drop_first_m2 {
@@ -445,6 +461,7 @@ impl<R: RandomSource> CtrlCore<R> {
             return;
         };
         self.models.remove(&evicted);
+        self.query_mids.remove(&evicted);
         let radios = self.nodes.radios_of(evicted);
         for radio in &radios {
             self.remove_em_config_chain(*radio, now);
@@ -457,12 +474,13 @@ impl<R: RandomSource> CtrlCore<R> {
         tracing::info!(agent = %evicted, "peer model evicted, the table is full");
     }
 
-    /// Forgets the state a radio keeps outside its node and link: its proto deadline and its
-    /// Renew retry counter. Called when a radio moves to another agent and when its agent is
-    /// evicted. Neither is a cancel, so no Renew is sent and no episode starts.
+    /// Forgets the radio's proto deadline, Renew retry counter and last M2 record when a
+    /// radio moves to another agent or its agent is evicted. Neither is a cancel, so no
+    /// Renew is sent and no episode starts.
     pub(crate) fn reset_radio_per_radio_state(&mut self, key: NodeKey) {
         self.proto_deadlines.retain(|deadline| deadline.key != key);
         self.renew_counts.remove(&key);
+        self.sent_m2.remove(&key);
     }
 
     /// Activation and readiness after an event; restarts the idle orchestrator deadline.

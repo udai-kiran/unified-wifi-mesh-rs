@@ -16,6 +16,7 @@ use em_msg::bodies::{
     ApRadioAdvancedCapabilities, ApRadioBasicCapabilities, BasicOperatingClass,
     Profile2ApCapability,
 };
+use em_msg::wsc::{WscAttrId, WscAttrIter};
 use em_msg::{CmduHeader, TlvIter, readers, validate};
 use em_types::{FreqBand, MacAddr, MsgType, ProfileType, TlvType};
 
@@ -251,10 +252,25 @@ impl Harness {
 
     /// A Topology Response from the agent for the given BSSs, one per radio.
     fn response(&mut self, agent: MacAddr, ssid: &[u8], radios: &[MacAddr]) {
-        let bsses: Vec<[Bss<'_>; 1]> = radios
+        let reports: Vec<_> = radios.iter().map(|&radio| (radio, ssid)).collect();
+        self.response_with_bsses(agent, &reports, 5);
+    }
+
+    fn response_with_bsses(&mut self, agent: MacAddr, reports: &[(MacAddr, &[u8])], msg_id: u16) {
+        self.response_with_bsses_and_empty_radios(agent, reports, &[], msg_id);
+    }
+
+    fn response_with_bsses_and_empty_radios(
+        &mut self,
+        agent: MacAddr,
+        reports: &[(MacAddr, &[u8])],
+        empty_radios: &[MacAddr],
+        msg_id: u16,
+    ) {
+        let bsses: Vec<[Bss<'_>; 1]> = reports
             .iter()
             .enumerate()
-            .map(|(index, radio)| {
+            .map(|(index, &(radio, ssid))| {
                 let mut bssid = radio.octets();
                 bssid[0] = 0x12 + u8::try_from(index).unwrap();
                 [Bss {
@@ -268,16 +284,26 @@ impl Harness {
                 }]
             })
             .collect();
-        let view: Vec<Radio<'_>> = radios
+        let mut view: Vec<Radio<'_>> = reports
             .iter()
             .zip(&bsses)
-            .map(|(ruid, bss)| Radio {
+            .map(|((ruid, _), bss)| Radio {
                 ruid: *ruid,
                 bsses: bss,
             })
             .collect();
-        let cmdu = topology::build_response(agent, &view, 5, false).unwrap();
+        view.extend(empty_radios.iter().map(|&ruid| Radio { ruid, bsses: &[] }));
+        let cmdu = topology::build_response(agent, &view, msg_id, false).unwrap();
         self.send(agent, &cmdu);
+    }
+
+    fn last_query_mid(&self, agent: MacAddr) -> u16 {
+        let (_, query) = self
+            .frames_of(MsgType::TOPOLOGY_QUERY)
+            .into_iter()
+            .rfind(|(_, frame)| frame.remote == agent)
+            .unwrap();
+        header_of(&query.cmdu).msg_id
     }
 
     /// A Topology Response from the agent after all its BSSs were torn down.
@@ -486,6 +512,64 @@ fn a_second_m1_leaves_the_radio_in_topo_sync_pending() {
     harness.run_for(Duration::from_millis(600));
     assert_eq!(harness.state(RADIO_5), CtrlState::TopoSyncPending);
     assert!(harness.core.orch.is_type_in_progress(CommandType::EmConfig));
+}
+
+#[test]
+fn an_m1_on_another_band_updates_the_radio_band() {
+    let mut harness = Harness::new();
+    harness.search(AGENT);
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSyncPending);
+    assert_eq!(
+        harness.core.nodes().get(key(RADIO_5)).unwrap().band,
+        Some(FreqBand::BAND_5_GHZ)
+    );
+    harness.frames.clear();
+
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_2_4_GHZ);
+
+    let m2s = harness.frames_of(MsgType::AP_AUTOCONFIGURATION_WSC);
+    assert_eq!(m2s.len(), 1);
+    assert_eq!(m2s[0].1.remote, AGENT);
+    assert_eq!(
+        harness.core.nodes().get(key(RADIO_5)).unwrap().band,
+        Some(FreqBand::BAND_2_4_GHZ)
+    );
+    harness.run_for(42 * SECOND);
+    assert_eq!(harness.state(RADIO_5), CtrlState::Misconfigured);
+    assert!(harness.renews_for(AGENT, FreqBand::BAND_2_4_GHZ) > 0);
+    assert_eq!(harness.renews_for(AGENT, FreqBand::BAND_5_GHZ), 0);
+}
+
+#[test]
+fn an_m1_on_60_ghz_keeps_60_ghz_for_the_renew() {
+    // intentional-difference:rf-band-60-ghz-kept
+    let mut harness = Harness::new();
+    harness.search(AGENT);
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSyncPending);
+    assert_eq!(
+        harness.core.nodes().get(key(RADIO_5)).unwrap().band,
+        Some(FreqBand::BAND_5_GHZ)
+    );
+    harness.frames.clear();
+
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_60_GHZ);
+
+    let m2s = harness.frames_of(MsgType::AP_AUTOCONFIGURATION_WSC);
+    assert_eq!(m2s.len(), 1);
+    assert_eq!(m2s[0].1.remote, AGENT);
+    assert_eq!(
+        harness.core.nodes().get(key(RADIO_5)).unwrap().band,
+        Some(FreqBand::BAND_60_GHZ)
+    );
+    harness.run_for(42 * SECOND);
+    assert_eq!(harness.state(RADIO_5), CtrlState::Misconfigured);
+    assert_eq!(
+        harness.frames_of(MsgType::AP_AUTOCONFIGURATION_RENEW).len(),
+        1
+    );
+    assert_eq!(harness.renews_for(AGENT, FreqBand::BAND_60_GHZ), 1);
 }
 
 #[test]
@@ -1701,6 +1785,22 @@ fn assert_tear_down(harness: &Harness, agent: MacAddr, mut radio: AgentRadio) {
     assert!(configs[0].multi_ap.tear_down);
 }
 
+fn assert_single_ssid_m2(harness: &Harness, agent: MacAddr, session: &mut Session, ssid: &[u8]) {
+    let m2s = harness.frames_of(MsgType::AP_AUTOCONFIGURATION_WSC);
+    assert_eq!(m2s.len(), 1);
+    assert_eq!(m2s[0].1.remote, agent);
+    let configs = wsc::accept_m2(
+        session,
+        AgentState::WscM2Pending,
+        CONTROLLER,
+        &m2s[0].1.cmdu,
+    )
+    .unwrap();
+    assert_eq!(configs.len(), 1);
+    assert_eq!(configs[0].ssid, ssid);
+    assert!(!configs[0].multi_ap.tear_down);
+}
+
 #[test]
 fn an_approved_agent_gets_the_same_multi_bss_m2_as_without_the_gate() {
     let mut ungated = Harness::new();
@@ -1972,4 +2072,913 @@ fn a_rejected_agent_with_zero_bsses_reaches_topo_synchronized() {
         );
         assert_eq!(harness.state(OTHER_RADIO), CtrlState::TopoSynchronized);
     }
+}
+
+const ORDERED_PROFILE_AGENT: MacAddr = MacAddr::new([2, 0, 0, 0, 0, 3]);
+const BAND_LIMITED_AGENT: MacAddr = MacAddr::new([2, 0, 0, 0, 0, 4]);
+const PER_DEVICE_RESET: &str = r#"{
+  "em-rs:Config": {
+    "version": 1,
+    "device_profiles": {
+      "a": {"bands": {"5": ["front"], "2.4": ["back"]}},
+      "b": {"bands": {"5": ["back"]}},
+      "ordered": {"bands": {"5": ["back", "front"]}},
+      "band-limited": {"bands": {"2.4": ["front"]}}
+    },
+    "devices": {
+      "02:00:00:00:00:01": {"state": "approved", "device_profile": "a"},
+      "02:00:00:00:00:07": {"state": "approved", "device_profile": "b"},
+      "02:00:00:00:00:03": {"state": "approved", "device_profile": "ordered"},
+      "02:00:00:00:00:04": {"state": "approved", "device_profile": "band-limited"}
+    },
+    "admission": {"shared_with_upstream": false, "discovery_timeout_secs": 60}
+  },
+  "wfa-dataelements:Reset": {
+    "NetworkSSIDList": [
+      {"SSID": "front", "PassPhrase": "front-pass", "Band": ["2.4", "5"], "Enable": true,
+       "HaulType": ["Fronthaul"], "AuthType": "WPA2 Personal"},
+      {"SSID": "back", "PassPhrase": "back-pass", "Band": ["2.4", "5"], "Enable": true,
+       "HaulType": ["Backhaul"], "AuthType": "WPA3 Personal"}
+    ]
+  }
+}"#;
+
+#[test]
+fn an_approved_device_gets_its_profile_rows_in_list_order() {
+    // intentional-difference:per-device-m2-selection
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(ORDERED_PROFILE_AGENT);
+    let mut radio = harness.m1(ORDERED_PROFILE_AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    let m2s = harness.frames_of(MsgType::AP_AUTOCONFIGURATION_WSC);
+    assert_eq!(m2s.len(), 1);
+    assert_eq!(m2s[0].1.remote, ORDERED_PROFILE_AGENT);
+    let configs = wsc::accept_m2(
+        &mut radio.session,
+        AgentState::WscM2Pending,
+        CONTROLLER,
+        &m2s[0].1.cmdu,
+    )
+    .unwrap();
+    assert_eq!(configs.len(), 2);
+    assert_eq!(configs[0].ssid, b"back");
+    assert_eq!(configs[1].ssid, b"front");
+    assert_eq!(
+        harness.core.sent_m2.get(&key(RADIO_5)).unwrap().ssids,
+        [b"back".as_slice(), b"front".as_slice()]
+    );
+}
+
+#[test]
+fn two_approved_devices_get_their_own_ssids() {
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    for (agent, radio, ssid) in [
+        (AGENT, RADIO_5, b"front".as_slice()),
+        (OTHER_AGENT, OTHER_RADIO, b"back".as_slice()),
+    ] {
+        harness.frames.clear();
+        harness.search(agent);
+        let mut radio = harness.m1(agent, radio, FreqBand::BAND_5_GHZ);
+        let m2s = harness.frames_of(MsgType::AP_AUTOCONFIGURATION_WSC);
+        assert_eq!(m2s.len(), 1);
+        assert_eq!(m2s[0].1.remote, agent);
+        let configs = wsc::accept_m2(
+            &mut radio.session,
+            AgentState::WscM2Pending,
+            CONTROLLER,
+            &m2s[0].1.cmdu,
+        )
+        .unwrap();
+        assert_eq!(configs.len(), 1);
+        assert_eq!(configs[0].ssid, ssid);
+    }
+}
+
+#[test]
+fn the_device_key_is_the_cmdu_sender_not_the_m1_mac_attribute() {
+    // 0014 D5 step 1: the sender selects the device profile.
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(AGENT);
+    harness.search(OTHER_AGENT);
+    let (cmdu, mut session) = harness.build_m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_eq!(wsc::parse_m1(&cmdu).unwrap().enrollee_mac(), AGENT);
+    harness.send(OTHER_AGENT, &cmdu);
+
+    let m2s = harness.frames_of(MsgType::AP_AUTOCONFIGURATION_WSC);
+    assert_eq!(m2s.len(), 1);
+    assert_eq!(m2s[0].1.remote, OTHER_AGENT);
+    let configs = wsc::accept_m2(
+        &mut session,
+        AgentState::WscM2Pending,
+        CONTROLLER,
+        &m2s[0].1.cmdu,
+    )
+    .unwrap();
+    assert_eq!(configs.len(), 1);
+    assert_eq!(configs[0].ssid, b"back");
+}
+
+#[test]
+fn an_approved_device_without_rows_for_the_band_gets_a_tear_down() {
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(BAND_LIMITED_AGENT);
+    let radio = harness.m1(BAND_LIMITED_AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_tear_down(&harness, BAND_LIMITED_AGENT, radio);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSyncPending);
+
+    // The replacement chain waits for the radio to become idle.
+    harness.frames.clear();
+    let radio = harness.m1(BAND_LIMITED_AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_tear_down(&harness, BAND_LIMITED_AGENT, radio);
+    assert_eq!(harness.state(RADIO_5), CtrlState::WscM2Sent);
+    let record = harness.core.sent_m2.get(&key(RADIO_5)).unwrap();
+    assert_eq!(record.ssids, [] as [Vec<u8>; 0]);
+}
+
+#[test]
+fn an_approved_device_on_a_band_outside_the_profile_lists_gets_a_tear_down() {
+    // per-device-m2-selection, 0014 E4 J1: 60 GHz has no profile list.
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(AGENT);
+    let radio = harness.m1(AGENT, RADIO_5, FreqBand::BAND_60_GHZ);
+    assert_tear_down(&harness, AGENT, radio);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSyncPending);
+    assert_eq!(
+        harness.core.nodes().get(key(RADIO_5)).unwrap().band,
+        Some(FreqBand::BAND_60_GHZ)
+    );
+    let record = harness.core.sent_m2.get(&key(RADIO_5)).unwrap();
+    assert_eq!(record.ssids, [] as [Vec<u8>; 0]);
+}
+
+#[test]
+fn a_pending_device_in_the_radio_flow_records_an_empty_m2() {
+    let mut harness = Harness::gated(GATED_RESET);
+    let pending = filler_agent(0);
+    harness.search(pending);
+    let (cmdu, session) = harness.build_m1(pending, RADIO_5, FreqBand::BAND_5_GHZ);
+    let nonce = wsc::parse_m1(&cmdu).unwrap().enrollee_nonce();
+    harness.send(pending, &cmdu);
+
+    assert_tear_down(&harness, pending, AgentRadio { session });
+    let record = harness.core.sent_m2.get(&key(RADIO_5)).unwrap();
+    assert_eq!(record.ssids, [] as [Vec<u8>; 0]);
+    assert_eq!(record.nonce, nonce);
+}
+
+#[test]
+fn the_record_holds_the_answered_nonce() {
+    let mut harness = Harness::gated(GATED_RESET);
+    harness.search(AGENT);
+    for _ in 0..2 {
+        let (cmdu, _) = harness.build_m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+        let nonce = wsc::parse_m1(&cmdu).unwrap().enrollee_nonce();
+        harness.send(AGENT, &cmdu);
+        assert_eq!(
+            harness.core.sent_m2.get(&key(RADIO_5)).unwrap().nonce,
+            nonce
+        );
+    }
+}
+
+#[test]
+fn a_fresh_m1_in_wsc_m2_sent_is_answered() {
+    // intentional-difference:fresh-m1-supersedes
+    let mut harness = Harness::gated(GATED_RESET);
+    harness.search(AGENT);
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_eq!(harness.state(RADIO_5), CtrlState::WscM2Sent);
+    let before = harness.frames_of(MsgType::AP_AUTOCONFIGURATION_WSC).len();
+
+    let (cmdu, _) = harness.build_m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    let nonce = wsc::parse_m1(&cmdu).unwrap().enrollee_nonce();
+    assert_ne!(
+        harness.core.sent_m2.get(&key(RADIO_5)).unwrap().nonce,
+        nonce
+    );
+    harness.send(AGENT, &cmdu);
+
+    let m2s = harness.frames_of(MsgType::AP_AUTOCONFIGURATION_WSC);
+    assert_eq!(m2s.len(), before + 1);
+    assert_eq!(m2s[before].1.remote, AGENT);
+    assert_eq!(
+        harness.core.sent_m2.get(&key(RADIO_5)).unwrap().nonce,
+        nonce
+    );
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSyncPending);
+    assert!(harness.core.orch.is_type_in_progress(CommandType::EmConfig));
+}
+
+#[test]
+fn an_identical_m1_retransmission_in_wsc_m2_sent_is_ignored() {
+    let mut harness = Harness::gated(GATED_RESET);
+    harness.search(AGENT);
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    let (cmdu, _) = harness.build_m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    let nonce = wsc::parse_m1(&cmdu).unwrap().enrollee_nonce();
+    harness.send(AGENT, &cmdu);
+    assert_eq!(harness.state(RADIO_5), CtrlState::WscM2Sent);
+    let ssids = [b"front".to_vec(), b"back".to_vec()];
+    let record = harness.core.sent_m2.get(&key(RADIO_5)).unwrap();
+    assert_eq!(record.nonce, nonce);
+    assert_eq!(record.ssids, ssids);
+    let before = harness.frames.len();
+
+    harness.send(AGENT, &cmdu);
+
+    assert_eq!(harness.frames.len(), before);
+    assert_eq!(harness.state(RADIO_5), CtrlState::WscM2Sent);
+    let record = harness.core.sent_m2.get(&key(RADIO_5)).unwrap();
+    assert_eq!(record.nonce, nonce);
+    assert_eq!(record.ssids, ssids);
+}
+
+fn m1_with_changed_wsc_attribute(cmdu: &[u8], id: WscAttrId) -> Vec<u8> {
+    let (_, area) = CmduHeader::parse(cmdu).unwrap();
+    let wsc = TlvIter::new(area)
+        .map(Result::unwrap)
+        .find(|tlv| tlv.tlv_type == TlvType::WSC)
+        .unwrap();
+    let attr = WscAttrIter::new(wsc.value)
+        .map(Result::unwrap)
+        .find(|attr| attr.id == id.0)
+        .unwrap();
+    let offset = attr.value.as_ptr().addr() - cmdu.as_ptr().addr();
+    let mut changed = cmdu.to_vec();
+    changed[offset + attr.value.len() - 1] ^= 1;
+    changed
+}
+
+#[test]
+fn an_m1_with_the_recorded_nonce_and_another_public_key_is_a_retransmission() {
+    // intentional-difference:fresh-m1-supersedes
+    let mut harness = Harness::gated(GATED_RESET);
+    harness.search(AGENT);
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    let (cmdu, _) = harness.build_m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    let nonce = wsc::parse_m1(&cmdu).unwrap().enrollee_nonce();
+    harness.send(AGENT, &cmdu);
+    assert_eq!(harness.state(RADIO_5), CtrlState::WscM2Sent);
+    assert_eq!(harness.core.sent_m2[&key(RADIO_5)].nonce, nonce);
+    let before = harness.frames.len();
+
+    let changed_key = m1_with_changed_wsc_attribute(&cmdu, WscAttrId::PUBLIC_KEY);
+    assert_eq!(wsc::parse_m1(&changed_key).unwrap().enrollee_nonce(), nonce);
+    harness.send(AGENT, &changed_key);
+    assert_eq!(harness.frames.len(), before);
+    assert_eq!(harness.state(RADIO_5), CtrlState::WscM2Sent);
+
+    let changed_nonce = m1_with_changed_wsc_attribute(&cmdu, WscAttrId::ENROLLEE_NONCE);
+    let fresh_nonce = wsc::parse_m1(&changed_nonce).unwrap().enrollee_nonce();
+    assert_ne!(fresh_nonce, nonce);
+    harness.send(AGENT, &changed_nonce);
+    assert_eq!(harness.frames.len(), before + 1);
+    let (_, m2) = &harness.frames[before];
+    assert_eq!(m2.remote, AGENT);
+    assert_eq!(
+        header_of(&m2.cmdu).msg_type,
+        MsgType::AP_AUTOCONFIGURATION_WSC
+    );
+    assert_eq!(harness.core.sent_m2[&key(RADIO_5)].nonce, fresh_nonce);
+}
+
+#[test]
+fn without_the_gate_a_fresh_m1_in_wsc_m2_sent_is_still_ignored() {
+    let mut harness = Harness::new();
+    harness.search(AGENT);
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_eq!(harness.state(RADIO_5), CtrlState::WscM2Sent);
+    let before = harness.frames.len();
+
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+
+    assert_eq!(harness.frames.len(), before);
+    assert_eq!(harness.state(RADIO_5), CtrlState::WscM2Sent);
+}
+
+#[test]
+fn a_fresh_m1_clears_the_query_mids() {
+    let mut harness = Harness::gated(GATED_RESET);
+    harness.search(AGENT);
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    harness.run_for(SECOND);
+    let mid = harness.last_query_mid(AGENT);
+    assert!(harness.core.query_mids[&AGENT].contains(&mid));
+
+    // A second M2 would clear the Query MIDs before the fresh-M1 check runs.
+    harness
+        .core
+        .nodes
+        .table
+        .get_mut(key(RADIO_5))
+        .unwrap()
+        .state = CtrlState::WscM2Sent;
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+
+    assert!(!harness.core.query_mids.contains_key(&AGENT));
+}
+
+#[test]
+fn a_fresh_m1_restarts_topology_sync_end_to_end() {
+    // intentional-difference:fresh-m1-supersedes
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(AGENT);
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_eq!(
+        harness.frames_of(MsgType::AP_AUTOCONFIGURATION_WSC).len(),
+        1
+    );
+    harness.run_for(SECOND);
+    let first_mid = harness.last_query_mid(AGENT);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSyncPending);
+
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_eq!(harness.state(RADIO_5), CtrlState::WscM2Sent);
+    harness.frames.clear();
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_eq!(
+        harness.frames_of(MsgType::AP_AUTOCONFIGURATION_WSC).len(),
+        1
+    );
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSyncPending);
+
+    let report = [(RADIO_5, b"front".as_slice())];
+    harness.response_with_bsses(AGENT, &report, first_mid);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSyncPending);
+    assert!(!harness.mismatch(RADIO_5));
+
+    harness.run_for(SECOND);
+    let next_mid = harness.last_query_mid(AGENT);
+    assert_ne!(next_mid, first_mid);
+    harness.response_with_bsses(AGENT, &report, next_mid);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSynchronized);
+}
+
+#[test]
+fn a_fresh_m1_replaces_the_recorded_ssids() {
+    // intentional-difference:fresh-m1-supersedes (0014 D6, E4)
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(AGENT);
+    let (first_m1, mut first_session) = harness.build_m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    harness.send(AGENT, &first_m1);
+    assert_single_ssid_m2(&harness, AGENT, &mut first_session, b"front");
+    harness.run_for(SECOND);
+    let first_mid = harness.last_query_mid(AGENT);
+    harness.response_with_bsses(AGENT, &[(RADIO_5, b"front")], first_mid);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSynchronized);
+
+    // The same radio's new RF Band selects the other row of the device profile.
+    harness.frames.clear();
+    let (second_m1, mut second_session) = harness.build_m1(AGENT, RADIO_5, FreqBand::BAND_2_4_GHZ);
+    assert_ne!(
+        wsc::parse_m1(&first_m1).unwrap().enrollee_nonce(),
+        wsc::parse_m1(&second_m1).unwrap().enrollee_nonce()
+    );
+    harness.send(AGENT, &second_m1);
+    assert_single_ssid_m2(&harness, AGENT, &mut second_session, b"back");
+    harness.run_for(SECOND);
+    let mid = harness.last_query_mid(AGENT);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSyncPending);
+
+    harness.response_with_bsses(AGENT, &[(RADIO_5, b"front")], mid);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSyncPending);
+    harness.response_with_bsses(AGENT, &[(RADIO_5, b"back")], mid);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSynchronized);
+}
+
+#[test]
+fn without_the_section_nothing_is_recorded() {
+    let mut harness = Harness::new();
+    harness.search(AGENT);
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert!(harness.core.sent_m2.is_empty());
+}
+
+#[test]
+fn a_response_to_an_old_query_is_ignored() {
+    // intentional-difference:topology-response-mid
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(AGENT);
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    harness.run_for(SECOND);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSyncPending);
+    let mid = harness.last_query_mid(AGENT);
+
+    harness.response_with_zero_bsses(AGENT, &[RADIO_5], mid.wrapping_sub(1));
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSyncPending);
+    assert!(!harness.mismatch(RADIO_5));
+
+    harness.response_with_zero_bsses(AGENT, &[RADIO_5], mid);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSynchronized);
+}
+
+#[test]
+fn a_new_m2_clears_the_query_mids() {
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(AGENT);
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    harness.run_for(SECOND);
+    let old_mid = harness.last_query_mid(AGENT);
+    assert!(harness.core.query_mids[&AGENT].contains(&old_mid));
+
+    harness.m1(AGENT, RADIO_24, FreqBand::BAND_2_4_GHZ);
+    assert!(harness.core.sent_m2.contains_key(&key(RADIO_24)));
+    assert!(!harness.core.query_mids.contains_key(&AGENT));
+
+    harness.response_with_zero_bsses(AGENT, &[RADIO_5], old_mid);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSyncPending);
+    assert_eq!(harness.state(RADIO_24), CtrlState::TopoSyncPending);
+}
+
+#[test]
+fn a_late_response_to_the_old_owner_after_a_move_is_ignored() {
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(AGENT);
+    harness.search(OTHER_AGENT);
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    harness.m1(AGENT, RADIO_24, FreqBand::BAND_2_4_GHZ);
+    harness.run_for(SECOND);
+    let old_mid = harness.last_query_mid(AGENT);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSyncPending);
+    assert_eq!(harness.state(RADIO_24), CtrlState::TopoSyncPending);
+
+    harness.m1(OTHER_AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_eq!(harness.owner(RADIO_5), Some(OTHER_AGENT));
+    harness.response_with_bsses(AGENT, &[(RADIO_5, b"front"), (RADIO_24, b"back")], old_mid);
+    assert!(!harness.mismatch(RADIO_24));
+    assert_eq!(harness.state(RADIO_24), CtrlState::TopoSyncPending);
+
+    harness.run_for(SECOND);
+    let new_mid = harness.last_query_mid(AGENT);
+    assert_ne!(new_mid, old_mid);
+    harness.response_with_bsses(AGENT, &[(RADIO_24, b"back")], new_mid);
+    assert_eq!(harness.state(RADIO_24), CtrlState::TopoSynchronized);
+}
+
+#[test]
+fn a_late_report_of_only_the_remaining_radio_after_a_move_is_ignored() {
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(AGENT);
+    harness.search(OTHER_AGENT);
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    harness.m1(AGENT, RADIO_24, FreqBand::BAND_2_4_GHZ);
+    harness.run_for(SECOND);
+    let old_mid = harness.last_query_mid(AGENT);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSyncPending);
+    assert_eq!(harness.state(RADIO_24), CtrlState::TopoSyncPending);
+
+    harness.m1(OTHER_AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_eq!(harness.owner(RADIO_5), Some(OTHER_AGENT));
+    harness.response_with_bsses(AGENT, &[(RADIO_24, b"back")], old_mid);
+
+    assert_eq!(harness.state(RADIO_24), CtrlState::TopoSyncPending);
+}
+
+#[test]
+fn the_query_mid_set_keeps_the_last_64() {
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(AGENT);
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    // Pause the orchestrator timeout while the radio's protocol ticks continue.
+    harness.core.orch_deadline = None;
+    harness.run_for(65 * SECOND);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSyncPending);
+
+    let sent: Vec<_> = harness
+        .frames_of(MsgType::TOPOLOGY_QUERY)
+        .into_iter()
+        .map(|(_, frame)| header_of(&frame.cmdu).msg_id)
+        .collect();
+    assert_eq!(sent.len(), 65);
+    let retained = &harness.core.query_mids[&AGENT];
+    assert!(!retained.contains(&sent[0]));
+    assert!(retained.iter().eq(&sent[1..]));
+}
+
+#[test]
+fn a_conforming_response_on_an_older_kept_mid_synchronizes() {
+    // intentional-difference:topology-response-mid
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(AGENT);
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    harness.m1(AGENT, RADIO_24, FreqBand::BAND_2_4_GHZ);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSyncPending);
+    assert_eq!(harness.state(RADIO_24), CtrlState::TopoSyncPending);
+
+    harness.run_for(SECOND);
+    let q1 = harness.last_query_mid(AGENT);
+    harness.run_for(SECOND);
+    let q2 = harness.last_query_mid(AGENT);
+    assert_ne!(q1, q2);
+
+    harness.response_with_bsses(AGENT, &[(RADIO_5, b"front"), (RADIO_24, b"back")], q1);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSynchronized);
+    assert_eq!(harness.state(RADIO_24), CtrlState::TopoSynchronized);
+}
+
+#[test]
+fn a_mid_kept_for_another_agent_is_not_accepted() {
+    // intentional-difference:topology-response-mid (0014 D6, E4)
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(AGENT);
+    harness.search(OTHER_AGENT);
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    harness.m1(OTHER_AGENT, OTHER_RADIO, FreqBand::BAND_5_GHZ);
+    harness.run_for(SECOND);
+    let agent_mid = harness.last_query_mid(AGENT);
+    let other_mid = harness.last_query_mid(OTHER_AGENT);
+    assert_ne!(agent_mid, other_mid);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSyncPending);
+    assert_eq!(harness.state(OTHER_RADIO), CtrlState::TopoSyncPending);
+
+    let report = [(RADIO_5, b"front".as_slice())];
+    harness.response_with_bsses(AGENT, &report, other_mid);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSyncPending);
+    harness.response_with_bsses(AGENT, &report, agent_mid);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSynchronized);
+    assert_eq!(harness.state(OTHER_RADIO), CtrlState::TopoSyncPending);
+}
+
+#[test]
+fn a_stateless_tear_down_to_a_refused_sender_keeps_the_owners_record() {
+    // intentional-difference:topology-ssid-per-device (0014 D6, E4)
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    let pending = filler_agent(0);
+    harness.search(AGENT);
+    let mut radio = harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_single_ssid_m2(&harness, AGENT, &mut radio.session, b"front");
+    harness.search(pending);
+    harness.run_for(SECOND);
+    let mid = harness.last_query_mid(AGENT);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSyncPending);
+    harness.frames.clear();
+
+    let refused = harness.m1(pending, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_eq!(harness.frames.len(), 1);
+    assert_tear_down(&harness, pending, refused);
+    assert_eq!(harness.owner(RADIO_5), Some(AGENT));
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSyncPending);
+
+    harness.response_with_bsses(AGENT, &[(RADIO_5, b"front")], mid);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSynchronized);
+}
+
+#[test]
+fn a_bss_with_an_ssid_sent_to_another_radio_is_a_mismatch() {
+    // intentional-difference:topology-ssid-per-device
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(AGENT);
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    harness.m1(AGENT, RADIO_24, FreqBand::BAND_2_4_GHZ);
+    assert_eq!(
+        harness.core.sent_m2[&key(RADIO_5)].ssids,
+        [b"front".as_slice()]
+    );
+    assert_eq!(
+        harness.core.sent_m2[&key(RADIO_24)].ssids,
+        [b"back".as_slice()]
+    );
+    harness.run_for(SECOND);
+    let mid = harness.last_query_mid(AGENT);
+
+    harness.response_with_bsses(AGENT, &[(RADIO_5, b"back"), (RADIO_24, b"back")], mid);
+    assert!(!harness.mismatch(RADIO_5));
+    assert!(!harness.mismatch(RADIO_24));
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSyncPending);
+    assert_eq!(harness.state(RADIO_24), CtrlState::TopoSyncPending);
+
+    harness.run_for(SECOND);
+    assert_ne!(harness.last_query_mid(AGENT), mid);
+}
+
+#[test]
+fn a_gated_mismatch_recovers_with_a_corrected_report() {
+    // intentional-difference:topology-mismatch-not-latched
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(AGENT);
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    harness.m1(AGENT, RADIO_24, FreqBand::BAND_2_4_GHZ);
+    harness.run_for(SECOND);
+    let mid = harness.last_query_mid(AGENT);
+
+    harness.response_with_bsses(AGENT, &[(RADIO_5, b"back"), (RADIO_24, b"back")], mid);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSyncPending);
+    assert_eq!(harness.state(RADIO_24), CtrlState::TopoSyncPending);
+
+    harness.run_for(SECOND);
+    let next_mid = harness.last_query_mid(AGENT);
+    assert_ne!(next_mid, mid);
+    harness.response_with_bsses(AGENT, &[(RADIO_5, b"front"), (RADIO_24, b"back")], next_mid);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSynchronized);
+    assert_eq!(harness.state(RADIO_24), CtrlState::TopoSynchronized);
+}
+
+#[test]
+fn a_gated_globally_unknown_ssid_is_not_latched() {
+    // intentional-difference:topology-mismatch-not-latched
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(AGENT);
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    harness.m1(AGENT, RADIO_24, FreqBand::BAND_2_4_GHZ);
+    harness.run_for(SECOND);
+    let mid = harness.last_query_mid(AGENT);
+
+    harness.response_with_bsses(
+        AGENT,
+        &[(RADIO_5, b"stranger"), (RADIO_24, b"stranger")],
+        mid,
+    );
+    assert!(!harness.mismatch(RADIO_5));
+    assert!(!harness.mismatch(RADIO_24));
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSyncPending);
+    assert_eq!(harness.state(RADIO_24), CtrlState::TopoSyncPending);
+    assert_eq!(harness.last_query_mid(AGENT), mid);
+
+    harness.run_for(SECOND);
+    let next_mid = harness.last_query_mid(AGENT);
+    assert_ne!(next_mid, mid);
+    harness.response_with_bsses(AGENT, &[(RADIO_5, b"front"), (RADIO_24, b"back")], next_mid);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSynchronized);
+    assert_eq!(harness.state(RADIO_24), CtrlState::TopoSynchronized);
+}
+
+#[test]
+fn a_gated_mismatch_that_persists_ends_in_the_40_s_cancel() {
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(AGENT);
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    harness.m1(AGENT, RADIO_24, FreqBand::BAND_2_4_GHZ);
+    let report = [(RADIO_5, b"back".as_slice()), (RADIO_24, b"back")];
+
+    for _ in 0..40 {
+        harness.frames.clear();
+        harness.run_for(SECOND);
+        assert_eq!(harness.frames_of(MsgType::TOPOLOGY_QUERY).len(), 1);
+        let mid = harness.last_query_mid(AGENT);
+        harness.response_with_bsses(AGENT, &report, mid);
+        for radio in [RADIO_5, RADIO_24] {
+            assert_eq!(harness.state(radio), CtrlState::TopoSyncPending);
+            assert!(!harness.mismatch(radio));
+        }
+        assert_eq!(
+            harness.frames_of(MsgType::AP_AUTOCONFIGURATION_RENEW).len(),
+            0
+        );
+    }
+
+    // The stage exceeds its 40 whole seconds on the next idle tick.
+    harness.run_for(SECOND);
+    assert_eq!(harness.state(RADIO_5), CtrlState::Misconfigured);
+    assert_eq!(harness.state(RADIO_24), CtrlState::Misconfigured);
+    assert_eq!(harness.renews_for(AGENT, FreqBand::BAND_5_GHZ), 1);
+    assert_eq!(harness.renews_for(AGENT, FreqBand::BAND_2_4_GHZ), 1);
+}
+
+#[test]
+fn after_a_gated_mismatch_and_a_radio_move_the_old_owner_can_synchronize() {
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(AGENT);
+    harness.search(OTHER_AGENT);
+    harness.m1(AGENT, RADIO_24, FreqBand::BAND_2_4_GHZ);
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    harness.run_for(SECOND);
+    let mid = harness.last_query_mid(AGENT);
+    harness.response_with_bsses(AGENT, &[(RADIO_24, b"front"), (RADIO_5, b"front")], mid);
+    assert_eq!(harness.state(RADIO_24), CtrlState::TopoSyncPending);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSyncPending);
+
+    harness.m1(OTHER_AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_eq!(harness.owner(RADIO_5), Some(OTHER_AGENT));
+    assert_eq!(harness.owner(RADIO_24), Some(AGENT));
+    harness.run_for(SECOND);
+    let next_mid = harness.last_query_mid(AGENT);
+    assert_ne!(next_mid, mid);
+    harness.response_with_bsses(AGENT, &[(RADIO_24, b"back")], next_mid);
+    assert_eq!(harness.state(RADIO_24), CtrlState::TopoSynchronized);
+}
+
+#[test]
+fn a_mismatch_on_a_radio_that_then_moves_does_not_block_the_rest() {
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(AGENT);
+    harness.search(OTHER_AGENT);
+    harness.m1(AGENT, RADIO_24, FreqBand::BAND_2_4_GHZ);
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    harness.run_for(SECOND);
+    let mid = harness.last_query_mid(AGENT);
+
+    harness.response_with_bsses(AGENT, &[(RADIO_24, b"back"), (RADIO_5, b"back")], mid);
+    assert_eq!(harness.state(RADIO_24), CtrlState::TopoSyncPending);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSyncPending);
+
+    harness.m1(OTHER_AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_eq!(harness.owner(RADIO_5), Some(OTHER_AGENT));
+    harness.run_for(SECOND);
+    let next_mid = harness.last_query_mid(AGENT);
+    assert_ne!(next_mid, mid);
+    harness.response_with_bsses(AGENT, &[(RADIO_24, b"back")], next_mid);
+
+    assert_eq!(harness.state(RADIO_24), CtrlState::TopoSynchronized);
+}
+
+#[test]
+fn an_unknown_radio_with_a_bss_is_still_a_mismatch() {
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(AGENT);
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    harness.run_for(SECOND);
+    let mid = harness.last_query_mid(AGENT);
+
+    harness.response_with_bsses(AGENT, &[(RADIO_5, b"front"), (OTHER_RADIO, b"front")], mid);
+    assert!(!harness.mismatch(RADIO_5));
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSyncPending);
+    harness.run_for(SECOND);
+    assert_ne!(harness.last_query_mid(AGENT), mid);
+}
+
+#[test]
+fn at_the_radio_cap_sync_recovers_after_the_fifth_radios_bss_disappears() {
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(AGENT);
+    let radios = [0, 1, 2, 3, 4].map(|n| radio_mac(1, n));
+    for &radio in &radios[..4] {
+        harness.m1(AGENT, radio, FreqBand::BAND_5_GHZ);
+    }
+    harness.run_for(SECOND);
+    let mid = harness.last_query_mid(AGENT);
+    harness.frames.clear();
+
+    let fifth = harness.m1(AGENT, radios[4], FreqBand::BAND_5_GHZ);
+    assert_tear_down(&harness, AGENT, fifth);
+    harness.assert_radio_absent(radios[4]);
+    let report = radios.map(|radio| (radio, b"front".as_slice()));
+    harness.response_with_bsses(AGENT, &report, mid);
+    for &radio in &radios[..4] {
+        assert_eq!(harness.state(radio), CtrlState::TopoSyncPending);
+        assert!(!harness.mismatch(radio));
+    }
+
+    harness.run_for(SECOND);
+    let next_mid = harness.last_query_mid(AGENT);
+    assert_ne!(next_mid, mid);
+    harness.response_with_bsses(AGENT, &report[..4], next_mid);
+    for &radio in &radios[..4] {
+        assert_eq!(harness.state(radio), CtrlState::TopoSynchronized);
+    }
+}
+
+#[test]
+fn a_mismatch_reported_before_a_stateless_tear_down_recovers() {
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(AGENT);
+    let radios = [0, 1, 2, 3, 4].map(|n| radio_mac(1, n));
+    let (tracked, untracked) = radios.split_at(4);
+    for &radio in tracked {
+        harness.m1(AGENT, radio, FreqBand::BAND_5_GHZ);
+    }
+    harness.run_for(SECOND);
+    let mid = harness.last_query_mid(AGENT);
+    let report = radios.map(|radio| (radio, b"front".as_slice()));
+
+    harness.response_with_bsses(AGENT, &report, mid);
+    for &radio in tracked {
+        assert_eq!(harness.state(radio), CtrlState::TopoSyncPending);
+    }
+
+    harness.frames.clear();
+    let fifth = harness.m1(AGENT, untracked[0], FreqBand::BAND_5_GHZ);
+    assert_tear_down(&harness, AGENT, fifth);
+    harness.assert_radio_absent(untracked[0]);
+    harness.run_for(SECOND);
+    let next_mid = harness.last_query_mid(AGENT);
+    assert_ne!(next_mid, mid);
+    harness.response_with_bsses_and_empty_radios(AGENT, &report[..4], untracked, next_mid);
+
+    for &radio in tracked {
+        assert_eq!(harness.state(radio), CtrlState::TopoSynchronized);
+    }
+}
+
+#[test]
+fn a_reported_radio_without_bss_outside_the_agent_is_not_a_mismatch() {
+    // intentional-difference:topology-ssid-per-device
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(AGENT);
+    let radios = [0, 1, 2, 3, 4].map(|n| radio_mac(1, n));
+    for &radio in &radios[..4] {
+        harness.m1(AGENT, radio, FreqBand::BAND_5_GHZ);
+    }
+    harness.run_for(SECOND);
+    let mid = harness.last_query_mid(AGENT);
+    harness.frames.clear();
+
+    let fifth = harness.m1(AGENT, radios[4], FreqBand::BAND_5_GHZ);
+    assert_tear_down(&harness, AGENT, fifth);
+    harness.assert_radio_absent(radios[4]);
+    harness.response_with_zero_bsses(AGENT, &radios, mid);
+
+    for &radio in &radios[..4] {
+        assert_eq!(harness.state(radio), CtrlState::TopoSynchronized);
+        assert!(!harness.mismatch(radio));
+    }
+}
+
+#[test]
+fn a_row_cut_by_max_bss_is_not_recorded_and_its_report_is_a_mismatch() {
+    // intentional-difference:topology-ssid-per-device
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(ORDERED_PROFILE_AGENT);
+    let mut params = m1_params(ORDERED_PROFILE_AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    params.basic.max_bss = 1;
+    let mut session = Session::new();
+    let cmdu = wsc::build_m1(
+        &params,
+        &mut harness.ids,
+        &mut harness.peer_random,
+        &mut session,
+    )
+    .unwrap();
+    harness.send(ORDERED_PROFILE_AGENT, &cmdu);
+    let m2s = harness.frames_of(MsgType::AP_AUTOCONFIGURATION_WSC);
+    assert_eq!(m2s.len(), 1);
+    let configs = wsc::accept_m2(
+        &mut session,
+        AgentState::WscM2Pending,
+        CONTROLLER,
+        &m2s[0].1.cmdu,
+    )
+    .unwrap();
+    assert_eq!(configs.len(), 1);
+    assert_eq!(configs[0].ssid, b"back");
+    assert_eq!(
+        harness.core.sent_m2[&key(RADIO_5)].ssids,
+        [b"back".as_slice()]
+    );
+
+    harness.run_for(SECOND);
+    let mid = harness.last_query_mid(ORDERED_PROFILE_AGENT);
+    harness.response_with_bsses(ORDERED_PROFILE_AGENT, &[(RADIO_5, b"front")], mid);
+    assert!(!harness.mismatch(RADIO_5));
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSyncPending);
+    harness.run_for(SECOND);
+    assert_ne!(harness.last_query_mid(ORDERED_PROFILE_AGENT), mid);
+}
+
+#[test]
+fn a_missing_configured_bss_is_not_a_mismatch() {
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(ORDERED_PROFILE_AGENT);
+    harness.m1(ORDERED_PROFILE_AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_eq!(harness.core.sent_m2[&key(RADIO_5)].ssids.len(), 2);
+    harness.run_for(SECOND);
+    let mid = harness.last_query_mid(ORDERED_PROFILE_AGENT);
+
+    harness.response_with_bsses(ORDERED_PROFILE_AGENT, &[(RADIO_5, b"front")], mid);
+    assert!(!harness.mismatch(RADIO_5));
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSynchronized);
+}
+
+#[test]
+fn a_moved_or_evicted_radio_loses_its_record() {
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(AGENT);
+    harness.search(OTHER_AGENT);
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert!(harness.core.sent_m2.contains_key(&key(RADIO_5)));
+
+    // A failed hand-off shows that the old record was removed before its replacement.
+    harness.core.m2_handoff = M2Handoff::Fail;
+    harness.m1(OTHER_AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_eq!(harness.owner(RADIO_5), Some(OTHER_AGENT));
+    assert!(!harness.core.sent_m2.contains_key(&key(RADIO_5)));
+}
+
+#[test]
+fn eviction_also_removes_the_agents_query_mids() {
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    let pending = filler_agent(1000);
+    harness.search(pending);
+    harness.m1(pending, RADIO_5, FreqBand::BAND_5_GHZ);
+    harness.run_for(SECOND);
+    let mid = harness.last_query_mid(pending);
+    assert!(harness.core.query_mids[&pending].contains(&mid));
+    assert!(harness.core.sent_m2.contains_key(&key(RADIO_5)));
+    fill_models(&mut harness, 256);
+
+    assert!(harness.core.peer(pending).is_none());
+    assert!(!harness.core.query_mids.contains_key(&pending));
+    assert!(!harness.core.sent_m2.contains_key(&key(RADIO_5)));
+}
+
+#[test]
+fn without_the_gate_any_mid_and_a_globally_known_ssid_are_accepted() {
+    let (mut harness, _, _) = two_radios();
+    harness.run_for(SECOND);
+    let mid = harness.last_query_mid(AGENT).wrapping_sub(1);
+    assert!(harness.core.query_mids.is_empty());
+
+    harness.response_with_bsses(AGENT, &[(OTHER_RADIO, b"back")], mid);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSynchronized);
+    assert_eq!(harness.state(RADIO_24), CtrlState::TopoSynchronized);
 }
