@@ -13,7 +13,7 @@ use em_msg::{AL_SAP_BUDGET, CmduHeader, MsgBuilder, RAW_BUDGET, TlvIter, readers
 use em_types::{FreqBand, MacAddr, MsgType, TlvType};
 use tokio::sync::mpsc::Receiver;
 
-use crate::platform::{Confirmation, FakePlatform, Platform};
+use crate::platform::{AppliedConfig, Confirmation, ConfirmedBss, FakePlatform, Platform};
 use crate::{AgentCore, AlMacChanged, Frame};
 
 const AGENT: MacAddr = MacAddr::new([2, 0, 0, 0, 0, 1]);
@@ -134,10 +134,10 @@ impl Harness {
         }
         for request in self.core.take_platform_requests() {
             self.platform
-                .apply_radio_config(request.radio, &request.bss);
+                .apply_radio_config(request.radio, request.apply_id, &request.bss);
         }
         while let Ok(confirmation) = self.confirmations.try_recv() {
-            self.core.platform_confirmed(confirmation.bss, self.now);
+            self.core.platform_confirmed(confirmation, self.now);
         }
     }
 
@@ -853,6 +853,8 @@ fn the_onewifi_cb_timeout_restarts_every_radio_under_a_new_dev_init() {
 
 /// The states in which a renew starts `cfg_renew` and those in which it is refused
 /// (`em_agent.cpp:2438-2447`).
+// intentional-difference:renew-all-radios
+// Upstream checks only the state of the first radio matching the Renew's band.
 #[test]
 fn a_renew_is_refused_in_the_listed_states_and_accepted_otherwise() {
     let refused = [
@@ -870,26 +872,40 @@ fn a_renew_is_refused_in_the_listed_states_and_accepted_otherwise() {
     for state in refused.iter().chain(&accepted) {
         let mut harness = registered(two_radios());
         harness.onboard_both();
-        harness
-            .core
-            .nodes
-            .get_mut(radio_key(RADIO_5))
-            .unwrap()
-            .state = *state;
+        for radio in [RADIO_24, RADIO_5] {
+            harness.core.nodes.get_mut(radio_key(radio)).unwrap().state = *state;
+        }
         harness.deliver(&renew_for(FreqBand::BAND_5_GHZ, CONTROLLER));
         let started = harness.core.orch.is_type_in_progress(CommandType::CfgRenew);
         assert_eq!(started, accepted.contains(state), "state {state:?}");
     }
 }
 
+// intentional-difference:renew-all-radios
+// Upstream drops the whole Renew if its band's radio is in a refused state (em_agent.cpp:2435-2447).
 #[test]
-fn a_renew_is_ignored_for_another_band_controller_or_a_running_cfg_renew() {
+fn a_renew_skips_a_radio_in_a_refused_state_and_renews_the_other() {
     let mut harness = registered(two_radios());
     harness.onboard_both();
-    // No 6 GHz radio.
-    harness.deliver(&renew_for(FreqBand::BAND_6_GHZ, CONTROLLER));
-    assert!(!harness.core.orch.is_type_in_progress(CommandType::CfgRenew));
-    // A renew from another controller than the one the radio found.
+    harness
+        .core
+        .nodes
+        .get_mut(radio_key(RADIO_5))
+        .unwrap()
+        .state = AgentState::WscM2Pending;
+    harness.deliver(&renew_for(FreqBand::BAND_5_GHZ, CONTROLLER));
+    assert!(harness.core.orch.is_type_in_progress(CommandType::CfgRenew));
+    harness.run_for(Duration::from_millis(300));
+    assert_eq!(harness.state(RADIO_24), AgentState::AutoconfigRenewPending);
+    assert_eq!(harness.state(RADIO_5), AgentState::WscM2Pending);
+}
+
+// intentional-difference:renew-all-radios
+// Upstream selects the first radio of the Renew's band (em_agent.cpp:2435-2442).
+#[test]
+fn a_renew_is_ignored_for_another_controller_or_a_running_cfg_renew() {
+    let mut harness = registered(two_radios());
+    harness.onboard_both();
     harness.deliver(&renew_for(FreqBand::BAND_5_GHZ, OTHER_AGENT));
     assert!(!harness.core.orch.is_type_in_progress(CommandType::CfgRenew));
 
@@ -898,28 +914,99 @@ fn a_renew_is_ignored_for_another_band_controller_or_a_running_cfg_renew() {
     // A second renew while the first runs is refused, whatever its band.
     harness.deliver(&renew_for(FreqBand::BAND_2_4_GHZ, CONTROLLER));
     harness.run_for(Duration::from_millis(300));
-    assert_eq!(harness.state(RADIO_24), AgentState::TopoSynchronized);
+    assert_eq!(
+        harness.radio_states(),
+        [AgentState::AutoconfigRenewPending; 2]
+    );
+    // Chain 0 was dev_init and chain 1 was onewifi_cb.
+    assert!(matches!(
+        harness.core.orch.command(ChainId(2)),
+        Some(em_cmd::Command::CfgRenew(renew))
+            if renew.radios == [radio_key(RADIO_24), radio_key(RADIO_5)]
+    ));
+    assert!(harness.core.orch.command(ChainId(3)).is_none());
 }
 
+// intentional-difference:renew-all-radios
+// Upstream ignores a Renew for a band with no radio (em_agent.cpp:2452-2455).
 #[test]
-fn a_renew_reruns_wsc_for_one_radio_and_confirms_again() {
+fn a_renew_for_a_band_the_agent_lacks_renews_every_radio() {
+    let mut harness = registered(two_radios());
+    harness.onboard_both();
+    harness.deliver(&renew_for(FreqBand::BAND_6_GHZ, CONTROLLER));
+    assert!(harness.core.orch.is_type_in_progress(CommandType::CfgRenew));
+    harness.run_for(Duration::from_millis(300));
+    assert_eq!(
+        harness.radio_states(),
+        [AgentState::AutoconfigRenewPending; 2]
+    );
+}
+
+// intentional-difference:query-waits-for-renew
+// Upstream's gate answers in autoconfig_renew_pending (ba4180b:src/em/config/em_configuration.cpp:6567-6592).
+#[test]
+fn a_topology_query_during_a_renew_is_not_answered() {
+    let mut harness = registered(two_radios());
+    harness.onboard_both();
+    let m1_count = harness.m1_frames().len();
+
+    harness.deliver(&renew_for(FreqBand::BAND_5_GHZ, CONTROLLER));
+    assert_eq!(
+        harness.radio_states(),
+        [AgentState::AutoconfigRenewPending; 2]
+    );
+    assert!(harness.query().is_none());
+    assert_eq!(
+        harness.radio_states(),
+        [AgentState::AutoconfigRenewPending; 2]
+    );
+    assert!(harness.core.orch.is_type_in_progress(CommandType::CfgRenew));
+
+    harness.run_for(SECOND);
+    assert_eq!(harness.m1_frames().len(), m1_count + 2);
+    assert_eq!(harness.radio_states(), [AgentState::WscM2Pending; 2]);
+}
+
+// intentional-difference:renew-all-radios
+// Upstream re-runs WSC only for the first radio of the Renew's band (em_agent.cpp:2400-2447).
+#[test]
+fn a_renew_reruns_wsc_on_every_radio_and_confirms_again() {
     let mut harness = registered(two_radios());
     harness.onboard_both();
     let m1_count = harness.m1_frames().len();
     harness.deliver(&renew_for(FreqBand::BAND_5_GHZ, CONTROLLER));
     harness.run_for(Duration::from_millis(300));
-    assert_eq!(harness.state(RADIO_5), AgentState::AutoconfigRenewPending);
-    assert!(!harness.core.rules.wsc.is_active(radio_key(RADIO_5)));
-    assert_eq!(harness.state(RADIO_24), AgentState::TopoSynchronized);
+    assert_eq!(
+        harness.radio_states(),
+        [AgentState::AutoconfigRenewPending; 2]
+    );
+    for radio in [RADIO_24, RADIO_5] {
+        assert!(!harness.core.rules.wsc.is_active(radio_key(radio)));
+    }
     // No Response is needed: M1 leaves from the proto tick.
     assert_eq!(harness.m1_frames().len(), m1_count);
     harness.run_for(SECOND);
-    assert_eq!(harness.m1_frames().len(), m1_count + 1);
-    assert_eq!(harness.state(RADIO_5), AgentState::WscM2Pending);
+    let m1s = harness.m1_frames();
+    assert_eq!(m1s.len(), m1_count + 2);
+    assert_eq!(
+        wsc::parse_m1(&m1s[m1_count].1.cmdu).unwrap().radio(),
+        RADIO_24
+    );
+    assert_eq!(
+        wsc::parse_m1(&m1s[m1_count + 1].1.cmdu).unwrap().radio(),
+        RADIO_5
+    );
+    assert_eq!(harness.radio_states(), [AgentState::WscM2Pending; 2]);
 
     harness.answer_m1(m1_count);
     harness.settle();
-    // cfg_renew finished at owconfig_pending and the platform confirmed again.
+    assert!(harness.state(RADIO_24) > AgentState::WscM2Pending);
+    assert_eq!(harness.state(RADIO_5), AgentState::WscM2Pending);
+    assert!(harness.core.orch.is_type_in_progress(CommandType::CfgRenew));
+    assert!(harness.query().is_none());
+
+    harness.answer_m1(m1_count + 1);
+    harness.settle();
     assert_eq!(harness.state(RADIO_5), AgentState::OneWifiBssconfigInd);
     assert!(!harness.core.orch.is_type_in_progress(CommandType::CfgRenew));
     assert!(harness.query().is_some());
@@ -928,6 +1015,8 @@ fn a_renew_reruns_wsc_for_one_radio_and_confirms_again() {
 
 // intentional-difference:renew-timeout-restart
 // Upstream's radio stays `unconfigured` (`em_orch_agent.cpp:64-71`).
+// intentional-difference:renew-all-radios
+// Upstream re-runs WSC only for the first radio of the Renew's band (em_agent.cpp:2400-2447).
 #[test]
 fn a_renew_followed_by_a_lost_m2_restarts_discovery_with_one_new_dev_init() {
     let mut harness = registered(two_radios());
@@ -935,10 +1024,10 @@ fn a_renew_followed_by_a_lost_m2_restarts_discovery_with_one_new_dev_init() {
     let m1_count = harness.m1_frames().len();
     harness.deliver(&renew_for(FreqBand::BAND_5_GHZ, CONTROLLER));
     harness.run_for(2 * SECOND);
-    assert_eq!(harness.m1_frames().len(), m1_count + 1);
-    assert_eq!(harness.state(RADIO_5), AgentState::WscM2Pending);
+    assert_eq!(harness.m1_frames().len(), m1_count + 2);
+    assert_eq!(harness.radio_states(), [AgentState::WscM2Pending; 2]);
 
-    // The M2 is lost. The radio gives up and a new dev_init opens the search gate.
+    // Both M2s are lost. One new dev_init opens the search gate.
     harness.run_for(20 * SECOND);
     assert!(harness.core.orch.is_type_in_progress(CommandType::DevInit));
     assert!(!harness.core.orch.is_type_in_progress(CommandType::CfgRenew));
@@ -948,9 +1037,12 @@ fn a_renew_followed_by_a_lost_m2_restarts_discovery_with_one_new_dev_init() {
         Some(em_cmd::Command::DevInit(_))
     ));
     assert!(harness.core.orch.command(ChainId(4)).is_none());
-    assert_eq!(harness.state(RADIO_5), AgentState::AutoconfigRspPending);
+    assert_eq!(
+        harness.radio_states(),
+        [AgentState::AutoconfigRspPending; 2]
+    );
 
-    // The search finds the controller and the radio completes.
+    // The search finds the controller and both radios complete.
     harness.respond(FreqBand::BAND_5_GHZ);
     harness.respond(FreqBand::BAND_2_4_GHZ);
     let first = harness.m1_frames().len() - 2;
@@ -1163,8 +1255,10 @@ fn the_onewifi_cb_restart_leaves_no_stale_cfg_renew_after_synchronization() {
 }
 
 /// A Renew accepted while the radios still search is queued behind `dev_init`
-/// (`em_agent.cpp:2400-2447`). Nothing has restarted discovery, so upstream's behaviour
-/// stands: the `cfg_renew` stays queued and runs once `dev_init` is done with the radio.
+/// (`em_agent.cpp:2400-2447`). The `cfg_renew` stays queued and runs once `dev_init`
+/// is done with the radios.
+// intentional-difference:renew-all-radios
+// Upstream re-runs WSC only for the first radio of the Renew's band (em_agent.cpp:2400-2447).
 #[test]
 fn a_renew_queued_behind_dev_init_still_runs_when_no_recovery_is_involved() {
     let mut harness = registered(two_radios());
@@ -1184,14 +1278,202 @@ fn a_renew_queued_behind_dev_init_still_runs_when_no_recovery_is_involved() {
     assert!(harness.core.orch.is_type_in_progress(CommandType::CfgRenew));
     assert_eq!(harness.state(RADIO_5), AgentState::OneWifiBssconfigInd);
 
-    // dev_init is done with the radios, then the cfg_renew sends a third M1 for the
-    // renewed radio alone, and no recovery dev_init is submitted.
+    // Once dev_init is done with the radios, cfg_renew sends an M1 for each radio
+    // without submitting a recovery dev_init.
     controller_second(&mut harness, &mut answered);
     let m1s = harness.m1_frames();
-    assert_eq!(m1s.len(), 3);
-    assert_eq!(wsc::parse_m1(&m1s[2].1.cmdu).unwrap().radio(), RADIO_5);
+    assert_eq!(m1s.len(), 4);
+    assert_eq!(wsc::parse_m1(&m1s[2].1.cmdu).unwrap().radio(), RADIO_24);
+    assert_eq!(wsc::parse_m1(&m1s[3].1.cmdu).unwrap().radio(), RADIO_5);
     assert!(!harness.core.orch.is_type_in_progress(CommandType::DevInit));
-    assert_eq!(harness.state(RADIO_24), AgentState::TopoSynchronized);
+    assert_eq!(harness.radio_states(), [AgentState::WscM2Pending; 2]);
+}
+
+// intentional-difference:renew-timeout-all-radios
+// Upstream resets only the radio being iterated (em_orch_agent.cpp:64-71).
+#[test]
+fn a_renew_timeout_resets_every_unfinished_radio_at_the_cancel() {
+    let mut harness = registered(two_radios());
+    harness.onboard_both();
+    let m1_count = harness.m1_frames().len();
+    let t0 = harness.now - harness.start;
+    harness.deliver(&renew_for(FreqBand::BAND_5_GHZ, CONTROLLER));
+    let m1_delay = Duration::from_millis(500);
+    for deadline in &mut harness.core.proto_deadlines {
+        deadline.due = harness.now + m1_delay;
+    }
+    harness.run_for(2 * SECOND);
+    let m1s = harness.m1_frames();
+    assert_eq!(m1s.len(), m1_count + 2);
+    assert_eq!(m1s[m1_count].0, t0 + m1_delay);
+    assert_eq!(m1s[m1_count + 1].0, t0 + m1_delay);
+    assert_eq!(
+        wsc::parse_m1(&m1s[m1_count].1.cmdu).unwrap().radio(),
+        RADIO_24
+    );
+    assert_eq!(harness.radio_states(), [AgentState::WscM2Pending; 2]);
+    for radio in [RADIO_24, RADIO_5] {
+        assert!(harness.core.rules.wsc.is_active(radio_key(radio)));
+    }
+
+    // The per-radio M2 wait cannot expire until 11 whole seconds after M1.
+    let m2_timeout = t0 + m1_delay + 11 * SECOND;
+    while harness.radio_states() == [AgentState::WscM2Pending; 2] {
+        let due = harness.core.next_deadline().unwrap();
+        harness.now = harness.now.max(due);
+        assert!(harness.now - harness.start < m2_timeout);
+        harness.tick_now();
+    }
+    assert_eq!(harness.radio_states(), [AgentState::Unconfigured; 2]);
+    for radio in [RADIO_24, RADIO_5] {
+        assert!(!harness.core.rules.wsc.is_active(radio_key(radio)));
+        // Recovery admission retires the cancelled stage before recovery can activate.
+        assert_eq!(harness.orch_state(radio), OrchState::Idle);
+    }
+    assert!(!harness.core.orch.is_type_in_progress(CommandType::CfgRenew));
+    // Chain 0 is startup dev_init, 1 is onewifi_cb, 2 is cfg_renew.
+    assert!(matches!(
+        harness.core.orch.command(ChainId(3)),
+        Some(em_cmd::Command::DevInit(_))
+    ));
+    assert!(harness.core.orch.command(ChainId(4)).is_none());
+
+    harness.answer_m1(m1_count);
+    assert_eq!(harness.state(RADIO_24), AgentState::Unconfigured);
+    assert!(!harness.core.rules.wsc.is_active(radio_key(RADIO_24)));
+
+    harness.run_for(2 * SECOND);
+    assert_eq!(
+        harness.radio_states(),
+        [AgentState::AutoconfigRspPending; 2]
+    );
+    harness.respond(FreqBand::BAND_2_4_GHZ);
+    harness.respond(FreqBand::BAND_5_GHZ);
+    assert_eq!(harness.m1_frames().len(), m1_count + 4);
+    harness.answer_m1(m1_count + 2);
+    harness.answer_m1(m1_count + 3);
+    harness.settle();
+    assert!(harness.query().is_some());
+    assert_eq!(harness.radio_states(), [AgentState::TopoSynchronized; 2]);
+}
+
+fn confirmed_ssids(harness: &Harness) -> Vec<Vec<u8>> {
+    harness
+        .core
+        .confirmed
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|bss| Vec::from(bss.ssid.as_slice()))
+        .collect()
+}
+
+// intentional-difference:confirmation-matches-applies
+// Upstream takes OneWifi's callback as current without apply identifiers (em_agent.cpp:266-281).
+#[test]
+fn a_confirmation_of_an_older_apply_starts_no_onewifi_cb() {
+    let mut harness = registered(two_radios());
+    harness.onboard_both();
+    let old_ssids = confirmed_ssids(&harness);
+    let onboarding_applies = Vec::from(harness.core.latest_applies.as_slice());
+    let onboarding_5 = *onboarding_applies
+        .iter()
+        .find(|apply| apply.radio == RADIO_5)
+        .unwrap();
+
+    let m1_count = harness.m1_frames().len();
+    harness.deliver(&renew_for(FreqBand::BAND_5_GHZ, CONTROLLER));
+    harness.run_for(SECOND);
+    assert_eq!(harness.m1_frames().len(), m1_count + 2);
+    for index in m1_count..m1_count + 2 {
+        let m1 = Vec::from(harness.m1_frames()[index].1.cmdu.as_slice());
+        let m2 = harness.controller.m2_for(&m1);
+        harness.core.received(CONTROLLER, &m2, harness.now);
+    }
+    let requests = harness.core.take_platform_requests();
+    assert_eq!(requests.len(), 2);
+    assert_ne!(requests[0].apply_id, requests[1].apply_id);
+    assert!(requests.iter().all(|request| {
+        onboarding_applies
+            .iter()
+            .all(|apply| request.apply_id > apply.apply_id)
+    }));
+    let current_applies: Vec<_> = requests
+        .iter()
+        .map(|request| AppliedConfig {
+            radio: request.radio,
+            apply_id: request.apply_id,
+        })
+        .collect();
+    let current_24 = *current_applies
+        .iter()
+        .find(|apply| apply.radio == RADIO_24)
+        .unwrap();
+    harness.core.platform_confirmed(
+        Confirmation {
+            bss: Vec::new(),
+            applies: vec![current_24, onboarding_5],
+        },
+        harness.now,
+    );
+    assert!(
+        !harness
+            .core
+            .orch
+            .is_type_in_progress(CommandType::OneWifiCb)
+    );
+    assert_eq!(harness.radio_states(), [AgentState::OwconfigPending; 2]);
+    assert_eq!(confirmed_ssids(&harness), old_ssids);
+
+    harness.core.platform_confirmed(
+        Confirmation {
+            bss: Vec::new(),
+            applies: current_applies,
+        },
+        harness.now,
+    );
+    harness.settle();
+    assert!(
+        harness
+            .core
+            .orch
+            .is_type_in_progress(CommandType::OneWifiCb)
+    );
+    assert_eq!(harness.radio_states(), [AgentState::OneWifiBssconfigInd; 2]);
+}
+
+// intentional-difference:confirmation-matches-applies
+// Upstream takes OneWifi's callback as current without apply identifiers (em_agent.cpp:266-281).
+#[test]
+fn a_late_confirmation_does_not_replace_the_current_bss() {
+    let mut harness = registered(two_radios());
+    harness.onboard_both();
+    let current_ssids = confirmed_ssids(&harness);
+    let stale_applies = harness
+        .core
+        .latest_applies
+        .iter()
+        .map(|apply| AppliedConfig {
+            radio: apply.radio,
+            apply_id: apply.apply_id - 1,
+        })
+        .collect();
+
+    harness.core.platform_confirmed(
+        Confirmation {
+            bss: vec![ConfirmedBss {
+                radio: RADIO_24,
+                band: FreqBand::BAND_2_4_GHZ,
+                bssid: RADIO_24,
+                ssid: Vec::from(b"old"),
+                haul_type: 0,
+            }],
+            applies: stale_applies,
+        },
+        harness.now,
+    );
+    assert_eq!(confirmed_ssids(&harness), current_ssids);
+    assert!(harness.query().is_some());
 }
 
 // Replay tests (0016 AC3): output determinism only. With the clock and both random sources
@@ -1254,7 +1536,7 @@ impl Replay {
         let mut network_key_digests = Vec::new();
         for request in self.core.take_platform_requests() {
             self.platform
-                .apply_radio_config(request.radio, &request.bss);
+                .apply_radio_config(request.radio, request.apply_id, &request.bss);
             platform_requests.push(format!("{request:?}"));
             for bss in &request.bss {
                 let digest = hash::digest(HashAlgorithm::Sha256, &[bss.network_key.expose()]);
@@ -1299,7 +1581,7 @@ impl Replay {
         let frames = self.core.received(CONTROLLER, cmdu, self.now);
         self.record(step, frames);
         while let Ok(confirmation) = self.confirmations.try_recv() {
-            self.core.platform_confirmed(confirmation.bss, self.now);
+            self.core.platform_confirmed(confirmation, self.now);
         }
     }
 

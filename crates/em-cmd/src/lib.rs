@@ -138,14 +138,15 @@ pub struct OneWifiCb {
     pub radios: Vec<NodeKey>,
 }
 
-/// The radio selected for an agent configuration renewal.
+/// The radios an agent configuration renewal re-runs WSC on, in node order.
 ///
-/// Upstream matches the command model's radio to a candidate
-/// (`src/orch/em_orch_agent.cpp:347-353`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Upstream matches the command model's one radio to a candidate
+/// (`src/orch/em_orch_agent.cpp:347-353`); the port lists every radio the Renew
+/// covers (0014 D17, `renew-all-radios`).
+#[derive(Debug, PartialEq, Eq)]
 pub struct CfgRenew {
-    /// Radio to renew.
-    pub radio: NodeKey,
+    /// Radios to renew.
+    pub radios: Vec<NodeKey>,
 }
 
 /// Controller inputs for the BSS-delete and topology-sync stages.
@@ -167,7 +168,7 @@ pub enum Command {
     DevInit(DevInit),
     /// Confirm a device's platform configuration.
     OneWifiCb(OneWifiCb),
-    /// Renew configuration for one agent radio.
+    /// Renew configuration for the listed agent radios (0014 D17).
     CfgRenew(CfgRenew),
     /// Configure one controller radio.
     EmConfig(EmConfig),
@@ -315,7 +316,9 @@ mod tests {
                 }],
             ),
             (
-                Command::CfgRenew(CfgRenew { radio }),
+                Command::CfgRenew(CfgRenew {
+                    radios: vec![radio],
+                }),
                 CommandType::CfgRenew,
                 vec![PlanStage {
                     op: OrchOp::TxCfgRenew,

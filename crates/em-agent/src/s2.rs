@@ -12,7 +12,7 @@ use em_types::MacAddr;
 
 use em_crypto::rand::RandomSource;
 
-use crate::{AgentCore, ApplyRadioConfig, Frame};
+use crate::{AgentCore, Frame};
 
 /// The states in which upstream refuses a renew (`em_agent.cpp:2438-2447`).
 fn renew_is_refused_in(state: AgentState) -> bool {
@@ -68,10 +68,7 @@ impl<R: RandomSource> AgentCore<R> {
         };
         tracing::info!(%radio, mid, bss = configs.len(), check_us, "M2 accepted");
         self.rules.wsc.clear(key);
-        self.platform_requests.push(ApplyRadioConfig {
-            radio,
-            bss: configs,
-        });
+        self.request_apply(radio, configs);
         let mut out = Outputs::new();
         self.set_state(key, AgentState::OwconfigPending, &mut out);
         self.finish_event(key, now, out, frames);
@@ -95,6 +92,16 @@ impl<R: RandomSource> AgentCore<R> {
             .iter()
             .filter_map(|key| self.nodes.get(*key).map(|node| node.state))
             .collect();
+        // intentional-difference:query-waits-for-renew
+        // The gate (ba4180b:src/em/config/em_configuration.cpp:6567-6592) accepts
+        // autoconfig_renew_pending, which sorts above onewifi_bssconfig_ind
+        // (ba4180b:inc/em_base.h:2352-2353). The response would report pre-Renew BSSs and
+        // set every radio to topo_synchronized, finishing cfg_renew without WSC.
+        // 0014 D17: answer only once every radio's latest apply is confirmed.
+        if states.contains(&AgentState::AutoconfigRenewPending) {
+            tracing::debug!(%remote, "Topology Query ignored: a radio is renewing");
+            return;
+        }
         let bss_per_radio: Vec<Vec<Bss<'_>>> = keys
             .iter()
             .map(|key| {
@@ -146,8 +153,10 @@ impl<R: RandomSource> AgentCore<R> {
         self.run_event_pass(now);
     }
 
-    /// A Renew picks one radio by band and starts `cfg_renew` for it
-    /// (`em_agent.cpp:2400-2447`, `em_agent.cpp:376-387`).
+    /// A Renew starts one `cfg_renew` for every radio whose controller is the sender or
+    /// unknown, skipping radios in the states upstream refuses. `EasyMesh` §7.1 calls for
+    /// renewing “for each of its radios, irrespective of the value specified in the
+    /// `SupportedFreqBand` TLV”.
     pub(crate) fn handle_renew(&mut self, cmdu: &[u8], now: Instant) {
         let route = match configuration::route_renew(cmdu) {
             Ok(route) => route,
@@ -172,33 +181,40 @@ impl<R: RandomSource> AgentCore<R> {
             tracing::info!(band = ?route.band, "renew refused: a recovery search is running");
             return;
         }
-        // Upstream skips a radio whose recorded controller is another AL MAC
-        // (`em_agent.cpp:2411-2430`) and takes the first radio of the band.
-        let radio = self.nodes.iter().find(|node| {
-            node.key.kind == NodeKind::Radio
-                && node.band == Some(route.band)
-                && node
-                    .controller
-                    .is_none_or(|controller| controller.al_mac == route.al_mac)
-        });
-        let Some(radio) = radio else {
-            tracing::info!(band = ?route.band, "renew ignored: no radio of this band");
-            return;
-        };
-        let (key, state, profile) = (radio.key, radio.state, radio.profile);
-        if renew_is_refused_in(state) {
-            tracing::info!(radio = %key.mac, ?state, "renew refused: the radio is in this state");
-            return;
-        }
-        if let Some(node) = self.nodes.get_mut(key) {
+        let mut radios = Vec::new();
+        // intentional-difference:renew-all-radios
+        // Upstream re-runs WSC on the first radio of the Renew's band and drops the Renew when
+        // that radio is in a refused state (ba4180b:src/agent/em_agent.cpp:2400-2455). EasyMesh
+        // §7.1 asks the agent to re-run onboarding on every radio, irrespective of the band
+        // (0014 D17); a radio in a refused state is skipped.
+        for node in self
+            .nodes
+            .iter_mut()
+            .filter(|node| node.key.kind == NodeKind::Radio)
+        {
+            let radio = node.key.mac;
+            if let Some(controller) = node.controller.filter(|peer| peer.al_mac != route.al_mac) {
+                tracing::info!(%radio, controller = %controller.al_mac, "renew skips a radio of another controller");
+                continue;
+            }
+            let state = node.state;
+            if renew_is_refused_in(state) {
+                tracing::info!(%radio, ?state, "renew skips a radio in this state");
+                continue;
+            }
             if node.controller.is_none() {
                 node.controller = Some(em_core::ControllerPeer {
                     al_mac: route.al_mac,
-                    profile,
+                    profile: node.profile,
                 });
             }
+            tracing::info!(%radio, band = ?route.band, "renew accepted");
+            radios.push(node.key);
         }
-        tracing::info!(radio = %key.mac, "renew accepted");
-        self.submit(Command::CfgRenew(CfgRenew { radio: key }), now);
+        if radios.is_empty() {
+            tracing::info!(band = ?route.band, "renew ignored: no radio can renew");
+            return;
+        }
+        self.submit(Command::CfgRenew(CfgRenew { radios }), now);
     }
 }

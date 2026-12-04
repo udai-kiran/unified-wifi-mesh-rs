@@ -39,7 +39,7 @@ S1 library part (synchronous core, tested without sockets) and the tokio event l
 
 ## S2 flow (note 0013 D4, D5)
 
-`AgentCore` keeps its inputs and gains `platform_confirmed(bss, now)` and
+`AgentCore` keeps its inputs and gains `platform_confirmed(confirmation, now)` and
 `take_platform_requests()`. After each input the loop hands the requests to the
 `Platform` and feeds confirmations back as inputs.
 
@@ -57,13 +57,15 @@ tests use. The clock is read only for the D9 timings (`build_us`, `check_us`).
 - **M2.** Accepted only in `wsc_m2_pending`, from the recorded controller, for the radio
   its AP Radio Identifier names (`em_core::wsc::accept_m2`). A rejected M2 is logged and
   the radio keeps waiting with its session. An accepted M2 queues an
-  `ApplyRadioConfig { radio, bss }` for the platform and puts the radio in
+  `ApplyRadioConfig { radio, apply_id, bss }` for the platform and puts the radio in
   `owconfig_pending`.
-- **Platform** (`src/platform.rs`). `Platform::apply_radio_config(radio, &[BssConfig])`
+- **Platform** (`src/platform.rs`). `Platform::apply_radio_config(radio, apply_id, &[BssConfig])`
   and `Platform::confirmations()`, the channel on which confirmations reach the loop.
   `FakePlatform` records each radio's BSSs with fake BSSIDs and sends one
   `Confirmation` once every radio has a configuration, and again after each later
-  configuration (a renewed radio).
+  configuration (a renewed radio). Each apply carries an identifier, and the confirmation
+  echoes the identifier per radio. The agent ignores any confirmation that does not cover
+  every radio's latest apply (`intentional-difference:confirmation-matches-applies`, 0014 D17).
 - **`onewifi_cb`** (`intentional-difference:onewifi-cb-per-device`). `platform_confirmed`
   stores the BSS list and submits one `onewifi_cb` for all radios; each radio in
   `owconfig_pending` moves to `onewifi_bssconfig_ind` when it starts. It is dropped while
@@ -86,17 +88,27 @@ tests use. The clock is read only for the D9 timings (`build_us`, `check_us`).
 - **Recovery** (`renew-timeout-restart`). When a radio is `unconfigured` and no `dev_init`
   is active or pending, the core cancels any `cfg_renew` of the radios and submits a new
   one. This follows the `onewifi_cb` timeout
-  and a renewed radio's lost M2 or `cfg_renew` timeout. A new `dev_init` starts every
+  and a renewed radio's lost M2 or `cfg_renew` timeout. At the cancel, a `cfg_renew`
+  timeout returns every unfinished renewed radio to `unconfigured` and clears its WSC
+  session (`renew-timeout-all-radios`, upstream resets only the iterated radio in
+  `em_orch_agent.cpp:64-71`). Without this, the other radio's session lived on until the recovery
+  `dev_init` started. A new `dev_init` starts every
   radio in `unconfigured`, as upstream (`em.cpp:112-113`), so a radio that was already
   configured is onboarded again. The `restart discovery` line carries a reason only when the
   pass that cancelled `onewifi_cb` or `cfg_renew` left a radio `unconfigured`; otherwise the new
   `dev_init` logs `a radio is unconfigured and no dev_init is active`.
-- **Renew** (`cfg_renew`). `AgentCore` picks the first radio of the Renew's band whose
-  recorded controller AL MAC is not another one, refuses while a `cfg_renew` is in
-  progress or the radio is in `autoconfig_renew_pending`, `wsc_m2_pending` or
-  `wsc_m2_processed` (`em_agent.cpp:2400-2447`), and otherwise submits `cfg_renew`. Its
-  start clears the session and sets `autoconfig_renew_pending`; the proto tick sends M1
-  and enters `wsc_m2_pending`; it finishes at `owconfig_pending`.
+- **Renew** (`cfg_renew`). `AgentCore` considers every radio whose recorded controller
+  is the sender or unknown, regardless of the Renew's band. It skips and logs radios in
+  `autoconfig_renew_pending`, `wsc_m2_pending` or `wsc_m2_processed`. The agent ignores the
+  Renew if no eligible radios remain and otherwise submits one `cfg_renew` listing them all
+  (`intentional-difference:renew-all-radios`, 0014 D17). Upstream picks the first matching
+  radio of the Renew's band and drops the Renew if that radio is in a refused state
+  (`ba4180b:src/agent/em_agent.cpp:2400-2455`). For each radio, the command clears the session
+  and sets `autoconfig_renew_pending`. The proto tick sends M1 and enters `wsc_m2_pending`.
+  The radio finishes at `owconfig_pending`. While any radio is in `autoconfig_renew_pending` the
+  agent does not answer a Topology Query (`intentional-difference:query-waits-for-renew`):
+  upstream's gate lets that state through and the answer would end the Renew with the old BSSs.
+  The agent refuses a Renew while a `cfg_renew` is in progress.
   It also refuses while the recovery `dev_init` that `reopen_search` submitted still exists
   (`intentional-difference:renew-refused-during-recovery`, 0014 D18 S2-R2-ADV-01); upstream accepts.
 - **WSC sessions** live in `AgentRules` and are cleared when a radio is set to
@@ -110,7 +122,8 @@ Log lines for the Docker checks: `M1 sent` (radio, mid, mac, build_us), `M2 acce
 bss, check_us), `M2 rejected` (radio, mid, reason), `platform confirmed` (bss), `onewifi_cb
 submitted`, `Topology Query answered` (controller), `topo_synchronized` (radio),
 `restart discovery` (reason `no M2 within 10 s of M1`, `onewifi_cb timeout` or
-`cfg_renew timeout`), `renew accepted` and `renew refused` (radio, state), `platform
+`cfg_renew timeout`), `renew accepted` (radio, band), `renew skips a radio in this state` (radio,
+state), `renew ignored: no radio can renew` (band), `platform
 applied a radio configuration` (radio, bss). `dev_init submitted` is logged for each
 `dev_init`, so a recovery shows as a second line.
 

@@ -129,7 +129,7 @@ impl OrchRole for TestRole {
                                 init.radios.iter().any(|radio| radio.ruid == node.key.mac)
                             }
                             Command::OneWifiCb(callback) => callback.radios.contains(&node.key),
-                            Command::CfgRenew(renew) => renew.radio == node.key,
+                            Command::CfgRenew(renew) => renew.radios.contains(&node.key),
                             Command::EmConfig(config) => config.radio == node.key,
                         })
             })
@@ -997,7 +997,9 @@ fn scoped_cancel_keeps_other_pending_candidates_and_finishes_only_selected_activ
         &mut orch,
         &mut role,
         &mut nodes,
-        Command::CfgRenew(CfgRenew { radio: radio(1) }),
+        Command::CfgRenew(CfgRenew {
+            radios: vec![radio(1)],
+        }),
         now,
     );
     on_event(&mut orch, &mut role, &mut nodes, now);
@@ -1050,7 +1052,9 @@ fn scoped_cancel_from_transient_runs_in_order_before_the_next_candidate() {
         &mut orch,
         &mut role,
         &mut nodes,
-        Command::CfgRenew(CfgRenew { radio: radio(1) }),
+        Command::CfgRenew(CfgRenew {
+            radios: vec![radio(1)],
+        }),
         now,
     );
     tick(&mut orch, &mut role, &mut nodes, now);
@@ -1143,7 +1147,9 @@ fn remove_chain_for_node_preserves_nonempty_pending_stages_and_other_command_typ
         &mut orch,
         &mut role,
         &mut nodes,
-        Command::CfgRenew(CfgRenew { radio: radio(1) }),
+        Command::CfgRenew(CfgRenew {
+            radios: vec![radio(1)],
+        }),
         now,
     );
     on_event(&mut orch, &mut role, &mut nodes, now);
@@ -1246,7 +1252,9 @@ fn new_command_types_are_in_progress_until_their_chains_finish() {
         Command::OneWifiCb(OneWifiCb {
             radios: vec![radio(1)],
         }),
-        Command::CfgRenew(CfgRenew { radio: radio(1) }),
+        Command::CfgRenew(CfgRenew {
+            radios: vec![radio(1)],
+        }),
         config(1),
     ];
     for cmd in commands {
@@ -1292,7 +1300,9 @@ fn per_agent_age_setup(role: &mut TestRole, now: Instant) -> (Orchestrator<TestR
         &mut orch,
         role,
         &mut nodes,
-        Command::CfgRenew(CfgRenew { radio: radio(3) }),
+        Command::CfgRenew(CfgRenew {
+            radios: vec![radio(3)],
+        }),
         now,
     );
     tick(&mut orch, role, &mut nodes, now);

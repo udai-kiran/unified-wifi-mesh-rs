@@ -31,11 +31,25 @@ pub struct ConfirmedBss {
     pub haul_type: u16,
 }
 
+/// One radio's apply that a confirmation reports: the identifier the agent gave the apply
+/// (0014 D17).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppliedConfig {
+    /// The radio whose configuration was applied.
+    pub radio: MacAddr,
+    /// The identifier the agent assigned to this apply.
+    pub apply_id: u64,
+}
+
 /// The platform's confirmation that the configuration of every radio is applied.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Confirmation {
     /// Every BSS of the device, in radio order.
     pub bss: Vec<ConfirmedBss>,
+    /// For every radio the platform has applied a configuration to, the identifier of its latest apply, including a radio
+    /// whose apply was a Tear Down and reports no BSS. The agent ignores a confirmation that lacks a radio's latest identifier
+    /// (0014 D17).
+    pub applies: Vec<AppliedConfig>,
 }
 
 /// The platform the agent runs on.
@@ -50,13 +64,15 @@ pub trait Platform {
 
     /// Applies the BSSs of one radio, one per accepted M2 (a Tear Down M2 gives one
     /// entry with `multi_ap.tear_down` set). The confirmation comes later on the channel.
-    fn apply_radio_config(&mut self, radio: MacAddr, bss: &[BssConfig]);
+    /// The confirmation that reports this configuration must carry `apply_id` for the radio.
+    fn apply_radio_config(&mut self, radio: MacAddr, apply_id: u64, bss: &[BssConfig]);
 }
 
 /// The BSSs a fake radio runs after its configuration was applied.
 #[derive(Debug)]
 struct AppliedRadio {
     radio: MacAddr,
+    apply_id: u64,
     bss: Vec<ConfirmedBss>,
 }
 
@@ -101,12 +117,17 @@ impl FakePlatform {
             return;
         };
         let mut bss = Vec::new();
+        let mut applies = Vec::new();
         for spec in &self.radios {
             if let Some(done) = self.applied.iter().find(|done| done.radio == spec.ruid) {
                 bss.extend(done.bss.iter().map(copy_confirmed));
+                applies.push(AppliedConfig {
+                    radio: done.radio,
+                    apply_id: done.apply_id,
+                });
             }
         }
-        if sender.try_send(Confirmation { bss }).is_err() {
+        if sender.try_send(Confirmation { bss, applies }).is_err() {
             tracing::warn!("the confirmation queue is full or closed, the confirmation is lost");
         }
     }
@@ -143,7 +164,7 @@ impl Platform for FakePlatform {
         receiver
     }
 
-    fn apply_radio_config(&mut self, radio: MacAddr, bss: &[BssConfig]) {
+    fn apply_radio_config(&mut self, radio: MacAddr, apply_id: u64, bss: &[BssConfig]) {
         let Some(band) = self.band_of(radio) else {
             tracing::warn!(%radio, "configuration for a radio the platform does not have");
             return;
@@ -164,6 +185,7 @@ impl Platform for FakePlatform {
         tracing::info!(%radio, bss = confirmed.len(), "platform applied a radio configuration");
         let entry = AppliedRadio {
             radio,
+            apply_id,
             bss: confirmed,
         };
         match self.applied.iter_mut().find(|done| done.radio == radio) {
@@ -184,7 +206,7 @@ mod tests {
     use em_msg::wsc::MultiApExtension;
     use em_types::{FreqBand, MacAddr};
 
-    use super::{FakePlatform, Platform, fake_bssid};
+    use super::{AppliedConfig, FakePlatform, Platform, fake_bssid};
 
     const RADIO_24: MacAddr = MacAddr::new([2, 0, 0, 0, 1, 1]);
     const RADIO_5: MacAddr = MacAddr::new([2, 0, 0, 0, 1, 2]);
@@ -222,6 +244,7 @@ mod tests {
         let mut confirmations = platform.confirmations();
         platform.apply_radio_config(
             RADIO_24,
+            1,
             &[
                 bss(RADIO_24, b"front", 0, false),
                 bss(RADIO_24, b"back", 1, false),
@@ -229,7 +252,7 @@ mod tests {
         );
         assert!(confirmations.try_recv().is_err());
 
-        platform.apply_radio_config(RADIO_5, &[bss(RADIO_5, b"front", 0, false)]);
+        platform.apply_radio_config(RADIO_5, 2, &[bss(RADIO_5, b"front", 0, false)]);
         let confirmation = confirmations.try_recv().unwrap();
         assert!(confirmations.try_recv().is_err());
         let seen: Vec<(MacAddr, &[u8], u16)> = confirmation
@@ -254,23 +277,53 @@ mod tests {
     fn a_later_configuration_confirms_again_and_a_tear_down_has_no_bss() {
         let mut platform = platform();
         let mut confirmations = platform.confirmations();
-        platform.apply_radio_config(RADIO_24, &[bss(RADIO_24, b"", 0, true)]);
-        platform.apply_radio_config(RADIO_5, &[bss(RADIO_5, b"front", 0, false)]);
+        platform.apply_radio_config(RADIO_24, 1, &[bss(RADIO_24, b"", 0, true)]);
+        platform.apply_radio_config(RADIO_5, 2, &[bss(RADIO_5, b"front", 0, false)]);
         assert_eq!(confirmations.try_recv().unwrap().bss.len(), 1);
 
-        platform.apply_radio_config(RADIO_24, &[bss(RADIO_24, b"new", 0, false)]);
+        platform.apply_radio_config(RADIO_24, 3, &[bss(RADIO_24, b"new", 0, false)]);
         let second = confirmations.try_recv().unwrap();
         assert_eq!(second.bss.len(), 2);
         assert_eq!(second.bss[0].ssid, b"new");
     }
 
     #[test]
+    fn the_confirmation_echoes_the_latest_apply_of_each_radio() {
+        let mut platform = platform();
+        let mut confirmations = platform.confirmations();
+        let first_24 = AppliedConfig {
+            radio: RADIO_24,
+            apply_id: 1,
+        };
+        let first_5 = AppliedConfig {
+            radio: RADIO_5,
+            apply_id: 2,
+        };
+        let second_24 = AppliedConfig {
+            radio: RADIO_24,
+            apply_id: 3,
+        };
+        platform.apply_radio_config(RADIO_24, 1, &[]);
+        platform.apply_radio_config(RADIO_5, 2, &[]);
+        assert_eq!(
+            confirmations.try_recv().unwrap().applies,
+            [first_24, first_5]
+        );
+
+        platform.apply_radio_config(RADIO_24, 3, &[]);
+        assert_eq!(
+            confirmations.try_recv().unwrap().applies,
+            [second_24, first_5]
+        );
+    }
+
+    #[test]
     fn an_unknown_radio_is_ignored() {
         let mut platform = platform();
         let mut confirmations = platform.confirmations();
-        platform.apply_radio_config(MacAddr::new([9; 6]), &[]);
-        platform.apply_radio_config(RADIO_24, &[]);
-        platform.apply_radio_config(RADIO_5, &[]);
+        platform.apply_radio_config(MacAddr::new([9; 6]), 1, &[]);
+        platform.apply_radio_config(RADIO_24, 2, &[]);
+        platform.apply_radio_config(RADIO_5, 3, &[]);
         assert_eq!(confirmations.try_recv().unwrap().bss.len(), 0);
     }
 }

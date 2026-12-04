@@ -231,7 +231,7 @@ impl<P: Platform> AgentApp<P> {
     fn apply_platform_requests(&mut self) {
         for request in self.role.take_platform_requests() {
             self.platform
-                .apply_radio_config(request.radio, &request.bss);
+                .apply_radio_config(request.radio, request.apply_id, &request.bss);
         }
     }
 
@@ -241,7 +241,7 @@ impl<P: Platform> AgentApp<P> {
             Some(ApplicationInput::Confirmation(confirmation)) => {
                 // The platform confirmed every radio's configuration (0013 D4).
                 if self.role_is_active() {
-                    self.role.platform_confirmed(confirmation.bss, now);
+                    self.role.platform_confirmed(confirmation, now);
                 }
             }
             Some(ApplicationInput::Closed) => {
