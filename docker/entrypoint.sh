@@ -1,17 +1,20 @@
 #!/bin/bash
 # Runs ieee1905-rs in a restart loop (so the checks can kill it without stopping the container), then
 #   HARNESS_MODE=s0 (default): runs the AL-SAP probe in the foreground (docs/0011 D4);
-#   HARNESS_MODE=s1 or s2: runs em-agent or em-ctrl under a second supervisor that docker/role-ctl.sh
-#   (installed as role-ctl) stops, starts and restarts with new arguments (docs/0012 D8, 0013 D10).
+#   HARNESS_MODE=s1 or s2: runs em-agent or em-ctrl under the role supervisor and role-ctl contract
+#   (docs/0012 D8, 0013 D10);
+#   HARNESS_MODE=s2a: the same role supervisor for Phase A (0014 D11/D13), installing the
+#   controller reset fixture only on first start and validating the admin socket directory.
 #
 # Environment:
 #   ROLE          agent | controller (required)
-#   HARNESS_MODE  s0 | s1 | s2 (default s0)
+#   HARNESS_MODE  s0 | s1 | s2 | s2a (default s0)
 #   IFACE         interface ieee1905-rs forwards on (default eth0)
 #   CONTROL_PATH  AL-SAP control socket (default: upstream's per-role path)
 #   DATA_PATH     AL-SAP data socket    (default: upstream's per-role path)
 #   LOG_DIR       log directory (default /var/log/s0)
 #   FIFO          probe command FIFO (default /run/s0/probe.fifo; s0 only)
+#   ADMIN_GROUP   admin socket group (default emadmin; s2a controller only)
 set -u
 
 case "${ROLE:-}" in
@@ -54,7 +57,46 @@ supervise_ieee1905() {
 }
 supervise_ieee1905 &
 
-if [ "${HARNESS_MODE:-s0}" = s1 ] || [ "${HARNESS_MODE:-s0}" = s2 ]; then
+if [ "${HARNESS_MODE:-s0}" = s1 ] || [ "${HARNESS_MODE:-s0}" = s2 ] || [ "${HARNESS_MODE:-s0}" = s2a ]; then
+    if [ "${HARNESS_MODE:-s0}" = s2a ] && [ "$ROLE" = controller ]; then
+        if ! install -d -m 0755 /nvram/phase-a; then
+            echo "entrypoint: failed to create /nvram/phase-a" >&2
+            exit 2
+        fi
+        # Preserve controller decisions saved in the persistent NVRAM directory across restarts; install
+        # only when absent, atomically (temporary file, then rename).
+        if [ ! -e /nvram/phase-a/Reset.json ]; then
+            rm -f /nvram/phase-a/Reset.json.tmp || {
+                echo "entrypoint: failed to remove stale /nvram/phase-a/Reset.json.tmp" >&2
+                exit 2
+            }
+            if ! install -m 0600 -o root -g root /etc/em-phase-a/Reset.json /nvram/phase-a/Reset.json.tmp; then
+                echo "entrypoint: failed to install /nvram/phase-a/Reset.json.tmp" >&2
+                exit 2
+            fi
+            if ! mv -f /nvram/phase-a/Reset.json.tmp /nvram/phase-a/Reset.json; then
+                echo "entrypoint: failed to rename /nvram/phase-a/Reset.json.tmp to /nvram/phase-a/Reset.json" >&2
+                exit 2
+            fi
+        fi
+        admin_group=${ADMIN_GROUP:-emadmin}
+        if ! install -d -m 2750 -o root -g "$admin_group" /run/em-admin; then
+            echo "entrypoint: failed to create /run/em-admin" >&2
+            exit 2
+        fi
+        if ! chmod 2750 /run/em-admin; then
+            echo "entrypoint: failed to set mode 2750 on /run/em-admin" >&2
+            exit 2
+        fi
+        admin_dir_state=$(stat -c '%a %U %G' /run/em-admin) || {
+            echo "entrypoint: failed to stat /run/em-admin" >&2
+            exit 2
+        }
+        if [ "$admin_dir_state" != "2750 root $admin_group" ]; then
+            echo "entrypoint: /run/em-admin has '$admin_dir_state'; expected '2750 root $admin_group'" >&2
+            exit 2
+        fi
+    fi
     case "$ROLE" in
     agent) role_binary=em-agent ;;
     controller) role_binary=em-ctrl ;;

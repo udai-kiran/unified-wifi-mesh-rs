@@ -1672,6 +1672,8 @@ mod tests {
         assert_eq!(bsses.len(), 1);
         assert!(bsses[0].multi_ap.tear_down);
         assert_eq!(bsses[0].haul_type, 0);
+        assert_eq!(bsses[0].ssid, [] as [u8; 0]);
+        assert_eq!(bsses[0].network_key.expose(), []);
     }
 
     #[test]
