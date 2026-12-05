@@ -47,5 +47,6 @@ section (E7 M6).
 ## Status
 
 Implemented (Stage 3 brief 7): argument parsing, the exchange and rendering, with unit tests and socket tests
-against a fake server. The end-to-end check against `em-ctrl` is in `crates/em-ctrl/tests/admin.rs`; the Docker
-check comes with Stage 3 brief 8. See [STATUS.md](../../STATUS.md).
+against a fake server. The end-to-end check against `em-ctrl` is in `crates/em-ctrl/tests/admin.rs`. The Docker
+check is `docker/run-phase-a.sh` (P3 to P11, erratum E8): uid 1000 is allowed, a group member who is not
+`admin_uid` gets `forbidden`, and a non-member cannot open the socket. See [STATUS.md](../../STATUS.md).

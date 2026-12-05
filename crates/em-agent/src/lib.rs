@@ -117,6 +117,7 @@ pub struct AgentCore<R: RandomSource = ProductionRandom> {
     al_mac: Option<MacAddr>,
     registered: bool,
     radios: Vec<RadioSpec>,
+    radio_max_bss: Vec<(MacAddr, u8)>,
     random: R,
     /// The clock for the D9 timing logs; the only clock the core reads.
     measure_now: fn() -> Instant,
@@ -175,6 +176,7 @@ impl<R: RandomSource> AgentCore<R> {
             al_mac: None,
             registered: false,
             radios,
+            radio_max_bss: Vec::new(),
             random,
             measure_now,
             confirmed: None,
@@ -643,7 +645,7 @@ impl<R: RandomSource> AgentCore<R> {
         // intentional-difference:no-early-ap-report-s2
         // Upstream sends an Early AP Capability Report before M1 when the controller asks
         // (`em_configuration.cpp:6351-6365`); it is deferred to S3 (0013 D8).
-        let params = wsc::m1_params(al_mac, controller, key.mac, band);
+        let params = wsc::m1_params(al_mac, controller, key.mac, band, &self.radio_max_bss);
         let session = self.rules.wsc.session_mut(key);
         // The build runs on the loop task: its time is the loop's stall for the DH key
         // generation (0013 D9).

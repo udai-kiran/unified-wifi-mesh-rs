@@ -43,8 +43,14 @@ pub(crate) enum AdminInput {
 /// Max concurrent admin connections (0014 D16).
 pub(crate) const MAX_CONNECTIONS: usize = 4;
 
+/// Bounds descriptors held by lingering peers. Drains do not count toward `MAX_CONNECTIONS`.
+const MAX_DRAINS: usize = 16;
+
 /// Time allowed to read one request (0014 D16).
 pub(crate) const READ_LIMIT: Duration = Duration::from_secs(2);
+
+/// Maximum number of unread bytes to discard after sending an admin reply (0014 D16).
+const DRAIN_LIMIT: u64 = 64 * 1024;
 
 /// Probes an existing socket before removing it as stale, then binds with mode 0660
 /// (0014 D16, erratum E7). Only a refused connection counts as stale; any other probe error is
@@ -96,8 +102,9 @@ pub(crate) fn bind(path: &Path) -> io::Result<UnixListener> {
 /// An accept error pauses new accepts for 100 ms while other work continues.
 ///
 /// On return, dropping the sole application sender signals the actor to stop. Dropping the
-/// connection task sets aborts pending reads and replies. An in-flight blocking write runs to
-/// completion and its result is discarded. If a write task panics, the actor's save stays in flight.
+/// connection task sets aborts pending reads, replies, and drains. An in-flight blocking write
+/// runs to completion and its result is discarded. If a write task panics, the actor's save stays
+/// in flight.
 #[allow(
     clippy::disallowed_methods,
     reason = "0014 D16, erratum E7: the admin socket I/O task sets the retry deadline"
@@ -113,6 +120,7 @@ pub(crate) async fn serve(
     tokio::pin!(stop);
     let mut reading = JoinSet::new();
     let mut replying = JoinSet::new();
+    let mut draining = JoinSet::new();
     let mut writing = JoinSet::new();
     let mut reset_file = Some(reset_file);
     let mut saves_open = true;
@@ -151,7 +159,7 @@ pub(crate) async fn serve(
                         }
                         replying.spawn(async move {
                             let reply = rx.await.unwrap_or(AdminReply::Error(ErrorCode::Internal));
-                            write_reply(stream, &reply).await;
+                            write_reply(stream, &reply).await
                         });
                     }
                     Some(Ok((stream, Err(Some(code))))) => {
@@ -162,7 +170,12 @@ pub(crate) async fn serve(
                     None => {}
                 }
             }
-            _ = replying.join_next(), if !replying.is_empty() => {}
+            reply = replying.join_next(), if !replying.is_empty() => {
+                if let Some(Ok(stream)) = reply.filter(|_| draining.len() < MAX_DRAINS) {
+                    draining.spawn(drain_reply(stream));
+                }
+            }
+            _ = draining.join_next(), if !draining.is_empty() => {}
             save = saves.recv(), if saves_open => {
                 if let Some(job) = save {
                     if let Some(path) = reset_file.take() {
@@ -226,11 +239,30 @@ async fn read_request(
     }
 }
 
-/// Writes one encoded reply and closes the stream (0014 D16).
-async fn write_reply(mut stream: UnixStream, reply: &AdminReply) {
+/// Writes one encoded reply, half-closes the write side, and returns the stream for draining
+/// (0014 D16, erratum E8 item 9).
+async fn write_reply(mut stream: UnixStream, reply: &AdminReply) -> UnixStream {
     if let Err(error) = stream.write_all(encode_reply(reply).as_bytes()).await {
         tracing::debug!(%error, "could not write admin reply");
     }
+    if let Err(error) = stream.shutdown().await {
+        tracing::debug!(%error, "could not shut down admin reply write side");
+    }
+    stream
+}
+
+/// Discards unread input within byte and time limits before closing (0014 D16, erratum E8 item 9).
+/// Closing an `AF_UNIX` stream with unread data can reset the peer before it reads the reply.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "0014 D16: the admin socket task bounds the time spent discarding unread bytes"
+)]
+async fn drain_reply(stream: UnixStream) {
+    let _ = tokio::time::timeout(
+        READ_LIMIT,
+        tokio::io::copy(&mut stream.take(DRAIN_LIMIT), &mut tokio::io::sink()),
+    )
+    .await;
 }
 
 /// Direct socket-task tests with the test acting as the controller (0014 D16).
@@ -359,7 +391,7 @@ mod tests {
         client
     }
 
-    /// Reads the entire reply and verifies the server closes its end.
+    /// Reads the entire reply through EOF.
     async fn read_reply(mut client: UnixStream) -> Vec<u8> {
         let mut bytes = Vec::new();
         timeout(READ_LIMIT * 2, client.read_to_end(&mut bytes))
@@ -469,6 +501,72 @@ mod tests {
         let client = UnixStream::connect(dir.socket()).await.unwrap();
         assert_eq!(read_reply(client).await, b"em-admin/1 err forbidden\n");
         server.stop().await;
+    }
+
+    /// Verifies a request already sent by an unauthorized peer cannot reset its reply (0014 D16).
+    #[tokio::test]
+    async fn unauthorized_peer_with_a_request_gets_the_forbidden_reply() {
+        let dir = TestDir::new();
+        // Root is always allowed, so this case requires a non-root test process.
+        if dir.uid() == 0 {
+            return;
+        }
+        let server = Server::start(&dir, None);
+        let mut client = request(&dir, b"em-admin/1 profiles\n").await;
+        client.shutdown().await.unwrap();
+        assert_eq!(read_reply(client).await, b"em-admin/1 err forbidden\n");
+        server.stop().await;
+    }
+
+    /// Verifies unread bytes from an over-long request cannot reset its error reply (0014 D16).
+    #[tokio::test]
+    async fn over_long_request_gets_the_bad_request_reply() {
+        let dir = TestDir::new();
+        let server = Server::start(&dir, Some(dir.uid()));
+        let mut bytes = vec![b'a'; MAX_REQUEST_LEN + 200];
+        bytes.push(b'\n');
+        let mut client = request(&dir, &bytes).await;
+        client.shutdown().await.unwrap();
+        assert_eq!(read_reply(client).await, b"em-admin/1 err bad-request\n");
+        server.stop().await;
+    }
+
+    /// Verifies error replies drain unread input and free slots while peers linger (0014 D16, erratum E8 item 9).
+    #[tokio::test]
+    async fn lingering_peers_do_not_block_an_authorized_request() {
+        let dir = TestDir::new();
+        let uid = dir.uid();
+        let mut server = Server::start(&dir, Some(uid));
+        // Over-long requests leave unread input for the same drain used after a forbidden reply.
+        let mut bytes = vec![b'a'; MAX_REQUEST_LEN + 10];
+        bytes.push(b'\n');
+        let mut lingering = Vec::new();
+        timeout(READ_LIMIT / 2, async {
+            const BAD_REQUEST: &[u8] = b"em-admin/1 err bad-request\n";
+            for _ in 0..MAX_CONNECTIONS {
+                let mut client = request(&dir, &bytes).await;
+                let mut reply = [0; BAD_REQUEST.len()];
+                client.read_exact(&mut reply).await.unwrap();
+                assert_eq!(reply, BAD_REQUEST);
+                lingering.push(client);
+            }
+        })
+        .await
+        .expect("timed out setting up lingering peers");
+
+        timeout(READ_LIMIT / 2, async {
+            let mut client = request(&dir, b"em-admin/1 profiles\n").await;
+            client.shutdown().await.unwrap();
+            server.answer_profiles().await;
+            let expected = encode_reply(&AdminReply::Profiles(vec!["a".into()]));
+            assert_eq!(read_reply(client).await, expected.as_bytes());
+        })
+        .await
+        .expect("lingering peers blocked the profiles request");
+        timeout(READ_LIMIT, server.stop())
+            .await
+            .expect("server stop timed out with lingering peers");
+        drop(lingering);
     }
 
     /// Verifies an invalid request receives an error without reaching the actor (S3).

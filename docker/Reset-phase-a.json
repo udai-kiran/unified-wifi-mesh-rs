@@ -1,0 +1,73 @@
+{
+    "em-rs:Config": {
+        "version": 1,
+        "device_profiles": {
+            "home": { "bands": { "2.4": ["Home", "Backhaul"], "5": ["Home", "Backhaul"] } },
+            "five": { "bands": { "2.4": ["Home", "Backhaul", "Guest", "IoT", "Setup"], "5": ["Guest"] } }
+        },
+        "devices": {},
+        "admission": {
+            "discovery_timeout_secs": 60,
+            "auto_rejected_capacity": 64,
+            "shared_with_upstream": true,
+            "admin_uid": 1000,
+            "admin_group": "emadmin",
+            "vendor_manifests": []
+        }
+    },
+    "wfa-dataelements:Reset": {
+        "ID": "OneWifiMesh",
+        "NumberOfDevices": 2,
+        "NetworkSSIDList": [{
+                "SSID": "Home",
+                "PassPhrase": "phase-a-home-wpa2",
+                "Band": ["2.4", "5"],
+                "Enable": true,
+                "AKMsAllowed": ["psk"],
+                "AdvertisementEnabled": true,
+                "MFPConfig": "Disabled",
+                "HaulType": ["Fronthaul"],
+                "AuthType": "WPA2 Personal"
+            }, {
+                "SSID": "Backhaul",
+                "PassPhrase": "phase-a-backhaul-sae",
+                "Band": ["2.4", "5"],
+                "Enable": true,
+                "AKMsAllowed": ["sae"],
+                "AdvertisementEnabled": true,
+                "MFPConfig": "Required",
+                "HaulType": ["Backhaul"],
+                "AuthType": "WPA3 Personal"
+            }, {
+                "SSID": "Guest",
+                "PassPhrase": "phase-a-guest-wpa2",
+                "Band": ["2.4", "5"],
+                "Enable": true,
+                "AKMsAllowed": ["psk"],
+                "AdvertisementEnabled": true,
+                "MFPConfig": "Disabled",
+                "HaulType": ["Hotspot"],
+                "AuthType": "WPA2 Personal"
+            }, {
+                "SSID": "IoT",
+                "PassPhrase": "phase-a-iot-wpa2",
+                "Band": ["2.4"],
+                "Enable": true,
+                "AKMsAllowed": ["psk"],
+                "AdvertisementEnabled": true,
+                "MFPConfig": "Disabled",
+                "HaulType": ["IoT"],
+                "AuthType": "WPA2 Personal"
+            }, {
+                "SSID": "Setup",
+                "PassPhrase": "phase-a-setup-wpa2",
+                "Band": ["2.4"],
+                "Enable": true,
+                "AKMsAllowed": ["psk"],
+                "AdvertisementEnabled": true,
+                "MFPConfig": "Disabled",
+                "HaulType": ["Configurator"],
+                "AuthType": "WPA2 Personal"
+            }]
+    }
+}

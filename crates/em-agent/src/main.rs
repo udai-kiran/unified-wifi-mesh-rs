@@ -58,7 +58,8 @@ async fn main() -> ExitCode {
         data_path: args.data,
         profile: args.profile,
     };
-    match run(config, FakePlatform::new(args.radios), stop).await {
+    let platform = FakePlatform::new(args.radios).with_radio_max_bss(args.radio_max_bss);
+    match run(config, platform, stop).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!(%error, "em-agent stopped");

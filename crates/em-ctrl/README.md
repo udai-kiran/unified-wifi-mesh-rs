@@ -253,6 +253,8 @@ ignored in a Search (E7 item 15). The client is `em-cli`; the wire format is `em
   peer's UID (root or `admission.admin_uid`, else `forbidden`), reads one request within 2 s and 513
   octets, forwards it with a oneshot reply, and runs each file write in `spawn_blocking`, sending the
   result back as `AdminInput::Saved`. At stop it returns and drops the sender, the loop's stop signal.
+  After writing a reply, it half-closes the write side and uses a separate pool of up to 16 drains
+  to discard up to 64 KiB of unread input for up to 2 s before closing (erratum E8 item 9).
 - `src/admin.rs` (in `CtrlCore`, pure) handles the requests. `list`, `show` and `profiles` always
   answer. Approve is applied only after its save is durable on disk: the core previews the transition,
   splices the would-be table (`em_db::splice_devices`), and replies once the write has renamed the
@@ -265,8 +267,8 @@ ignored in a Search (E7 item 15). The client is `em-cli`; the wire format is `em
   `save_finished`, and calls `poll_save` at the end of each pass; the retry time joins the core's
   deadlines only while no save is in flight (`AdminStore::retry_deadline`).
 - Limits (E7 item 14): the socket file stays after exit; a panicked write leaves mutating requests
-  `busy` until restart; a reply write has no time limit; the `/run/em-admin` directory and its group
-  are set up outside the controller (Stage 3 brief 8).
+  `busy` until restart; a reply write has no time limit. The init script sets up `/run/em-admin` and its group;
+  in Docker this is done by `docker/entrypoint.sh` in `HARNESS_MODE=s2a` (erratum E8 item 4).
 
 ## Running (note 0012 D7, D9)
 

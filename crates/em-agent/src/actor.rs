@@ -136,8 +136,19 @@ struct AgentApp<P: Platform> {
 impl<P: Platform> AgentApp<P> {
     fn new(profile: u8, platform: P, now: Instant) -> Self {
         let handler = TransportHandler::new(TransportPolicy::easymesh(), now);
+        let radios = platform.radios();
+        let radio_max_bss = radios
+            .iter()
+            .filter_map(|spec| {
+                platform
+                    .radio_max_bss(spec.ruid)
+                    .map(|count| (spec.ruid, count))
+            })
+            .collect();
+        let mut role = AgentCore::new(profile, radios);
+        role.radio_max_bss = radio_max_bss;
         Self {
-            role: AgentCore::new(profile, platform.radios()),
+            role,
             platform,
             handler,
             told: LinkState::default(),

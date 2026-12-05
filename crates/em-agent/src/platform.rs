@@ -15,6 +15,9 @@ use tokio::sync::mpsc::{self, Receiver, Sender};
 /// configuration, and the actor drains them as they arrive.
 const CONFIRMATION_QUEUE: usize = 8;
 
+/// Maximum fake BSS count; the agent never asks for more than 15 fake BSSs per radio.
+pub(crate) const MAX_FAKE_BSS: u8 = 15;
+
 /// One BSS the platform confirmed, standing in for `OneWifi`'s callback subdoc
 /// (`dm_easy_mesh_agent.cpp:309-385`).
 #[derive(Debug, PartialEq, Eq)]
@@ -57,6 +60,11 @@ pub trait Platform {
     /// The radios of this device, one node each.
     fn radios(&self) -> Vec<RadioSpec>;
 
+    /// The advertised BSS limit for a radio, or the agent's default if unspecified.
+    fn radio_max_bss(&self, _radio: MacAddr) -> Option<u8> {
+        None
+    }
+
     /// Opens the channel on which the platform reports confirmations to the actor.
     ///
     /// A later call replaces the channel opened by an earlier one.
@@ -83,6 +91,7 @@ struct AppliedRadio {
 #[derive(Debug)]
 pub struct FakePlatform {
     radios: Vec<RadioSpec>,
+    radio_max_bss: Vec<(MacAddr, u8)>,
     applied: Vec<AppliedRadio>,
     confirmed: Option<Sender<Confirmation>>,
 }
@@ -93,9 +102,17 @@ impl FakePlatform {
     pub const fn new(radios: Vec<RadioSpec>) -> Self {
         Self {
             radios,
+            radio_max_bss: Vec::new(),
             applied: Vec::new(),
             confirmed: None,
         }
+    }
+
+    /// Sets the advertised BSS limits by RUID, as parsed from the command line.
+    #[must_use]
+    pub fn with_radio_max_bss(mut self, radio_max_bss: Vec<(MacAddr, u8)>) -> Self {
+        self.radio_max_bss = radio_max_bss;
+        self
     }
 
     fn band_of(&self, radio: MacAddr) -> Option<FreqBand> {
@@ -144,18 +161,52 @@ fn copy_confirmed(bss: &ConfirmedBss) -> ConfirmedBss {
     }
 }
 
-/// A fake BSSID: the radio's MAC with the high nibble of its first octet set to the
-/// BSS number, so BSSs of one radio differ and keep the locally administered bit.
+/// A fake BSSID uses the index-th high nibble other than the radio's own, in ascending
+/// order. The low nibble (including the locally administered/unicast bits) is preserved.
+/// The agent never asks for more than [`MAX_FAKE_BSS`] BSSs; larger indexes clamp to the
+/// final available nibble.
 fn fake_bssid(radio: MacAddr, index: usize) -> MacAddr {
     let mut octets = radio.octets();
-    let number = u8::try_from(index + 1).unwrap_or(0x0f) & 0x0f;
+    let own = octets[0] >> 4;
+    let target = index.min(usize::from(MAX_FAKE_BSS - 1));
+    let mut position = 0;
+    let mut number = 0;
+    for candidate in 0..16 {
+        if candidate == own {
+            continue;
+        }
+        if position == target {
+            number = candidate;
+            break;
+        }
+        position += 1;
+    }
     octets[0] = (octets[0] & 0x0f) | (number << 4);
     MacAddr::new(octets)
+}
+
+fn format_ssids(confirmed: &[ConfirmedBss]) -> String {
+    confirmed
+        .iter()
+        .map(|bss| {
+            String::from_utf8_lossy(&bss.ssid)
+                .escape_debug()
+                .to_string()
+                .replace(',', "\\x2c")
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 impl Platform for FakePlatform {
     fn radios(&self) -> Vec<RadioSpec> {
         Vec::from(self.radios.as_slice())
+    }
+
+    fn radio_max_bss(&self, radio: MacAddr) -> Option<u8> {
+        self.radio_max_bss
+            .iter()
+            .find_map(|&(ruid, count)| (ruid == radio).then_some(count))
     }
 
     fn confirmations(&mut self) -> Receiver<Confirmation> {
@@ -182,7 +233,12 @@ impl Platform for FakePlatform {
                 haul_type: u16::from(config.haul_type),
             });
         }
-        tracing::info!(%radio, bss = confirmed.len(), "platform applied a radio configuration");
+        tracing::info!(
+            %radio,
+            bss = confirmed.len(),
+            ssids = %format_ssids(&confirmed),
+            "platform applied a radio configuration"
+        );
         let entry = AppliedRadio {
             radio,
             apply_id,
@@ -206,7 +262,7 @@ mod tests {
     use em_msg::wsc::MultiApExtension;
     use em_types::{FreqBand, MacAddr};
 
-    use super::{AppliedConfig, FakePlatform, Platform, fake_bssid};
+    use super::{AppliedConfig, ConfirmedBss, FakePlatform, Platform, fake_bssid, format_ssids};
 
     const RADIO_24: MacAddr = MacAddr::new([2, 0, 0, 0, 1, 1]);
     const RADIO_5: MacAddr = MacAddr::new([2, 0, 0, 0, 1, 2]);
@@ -236,6 +292,53 @@ mod tests {
             mac: radio,
             haul_type,
         }
+    }
+
+    fn confirmed_bss(ssid: &[u8]) -> ConfirmedBss {
+        ConfirmedBss {
+            radio: RADIO_24,
+            band: FreqBand::BAND_2_4_GHZ,
+            bssid: fake_bssid(RADIO_24, 0),
+            ssid: Vec::from(ssid),
+            haul_type: 0,
+        }
+    }
+
+    #[test]
+    fn ssid_log_preserves_order() {
+        let bsses = [confirmed_bss(b"front"), confirmed_bss(b"back")];
+        assert_eq!(format_ssids(&bsses), "front,back");
+    }
+
+    #[test]
+    fn fake_bssids_avoid_each_radio_nibble_and_preserve_the_low_nibble() {
+        for high_nibble in 0..16u8 {
+            let radio = MacAddr::new([(0x02 & 0x0f) | (high_nibble << 4), 0, 0, 0, 1, 1]);
+            let bssids: Vec<MacAddr> = (0..usize::from(super::MAX_FAKE_BSS))
+                .map(|index| fake_bssid(radio, index))
+                .collect();
+            assert!(bssids.iter().all(|bssid| *bssid != radio));
+            for (index, bssid) in bssids.iter().enumerate() {
+                assert!(!bssids[..index].contains(bssid));
+                assert_eq!(bssid.octets()[0] & 0x0f, radio.octets()[0] & 0x0f);
+            }
+        }
+    }
+
+    #[test]
+    fn ssid_log_renders_an_empty_list_as_an_empty_string() {
+        assert_eq!(format_ssids(&[]), "");
+    }
+
+    #[test]
+    fn ssid_log_escapes_commas_and_control_characters() {
+        let bsses = [confirmed_bss(b"a,b\n\t\0"), confirmed_bss(b"c")];
+        assert_eq!(format_ssids(&bsses), r"a\x2cb\n\t\0,c");
+    }
+
+    #[test]
+    fn ssid_log_replaces_invalid_utf8() {
+        assert_eq!(format_ssids(&[confirmed_bss(b"a\xffb")]), "a�b");
     }
 
     #[test]

@@ -1,8 +1,9 @@
-# Docker harness (S0, S1 and S2)
+# Docker harness (S0, S1, S2 and Phase A)
 
-Three harnesses share one image, one compose file and two nodes: S0 (below, `run-s0.sh`), S1 (section
-"S1 harness", `run-s1.sh`) and S2 (section "S2 harness", `run-s2.sh`). `HARNESS_MODE` in the compose file selects
-what the entrypoint runs (`s0`, `s1` or `s2`); the scripts set it.
+The harnesses share one image and compose file: S0 (below, `run-s0.sh`), S1 (section "S1 harness",
+`run-s1.sh`), S2 (section "S2 harness", `run-s2.sh`) and Phase A (section "Phase A harness",
+`run-phase-a.sh`). `HARNESS_MODE` in the compose file selects what the entrypoint runs (`s0`, `s1`, `s2` or `s2a`);
+the scripts set it.
 
 # S0 Docker harness
 
@@ -237,6 +238,42 @@ Check 5r (gating) counts the controller's `renew sent` lines per device. One Ren
 It exits 0 when it could run and check 5r passed (a prediction that did not hold is a result, not a failure) and 1
 when check 5r failed or the run could not happen (for example, the filter could not be installed).
 
+## Phase A harness
+
+`run-phase-a.sh` runs the Phase A Docker checks of `docs/0014-init-config-and-al-mac.md` D11 and D13
+(erratum E8) with the real binaries and `ieee1905-rs`. It uses agent A (node1, radios
+`02:00:00:00:01:01` on 2.4 GHz and `02:00:00:00:01:02` on 5 GHz), the controller (node2), and agent B (node3,
+radios `02:00:00:00:03:01` on 2.4 GHz with `max_bss` 5 and `02:00:00:00:03:02` on 5 GHz). Node3 runs as agent B
+through the `relay` compose profile.
+
+```sh
+docker/run-phase-a.sh         # build, start, run checks P1 to P11, tear down
+KEEP=1 docker/run-phase-a.sh  # leave the containers up afterwards
+```
+
+The script sets `HARNESS_MODE=s2a`. In this mode, the controller entrypoint installs
+`/etc/em-phase-a/Reset.json` as `/nvram/phase-a/Reset.json` with mode 0600, then creates `/run/em-admin` as
+`root:$ADMIN_GROUP` with mode 2750. `ADMIN_GROUP` defaults to `emadmin`. The image has three test accounts:
+uid 1000 is the admin and is in `emadmin`; uid 1001 is in `emadmin` but is not the admin; uid 1002 is outside
+the group. The reset file is `docker/Reset-phase-a.json`; its profiles are `home` and `five`, with a 60 s
+discovery timeout, `admin_uid` 1000 and `admin_group` `emadmin`.
+
+Checks:
+
+1. **P1.** Admin directory and socket setup.
+2. **P2.** Discovery and admission gate.
+3. **P3.** Approve A through `em-cli` without a controller restart.
+4. **P4.** Discovery timeout to AutoRejected and save.
+5. **P5.** Reject B.
+6. **P6.** Recovery from a lost approval wake.
+7. **P7.** Five BSSs across fragmentation.
+8. **P8.** Per-device SSIDs.
+9. **P9.** Revoke A.
+10. **P10.** Authorization: uid 1000 is allowed, uid 1001 gets `forbidden`, and uid 1002 cannot open the socket.
+11. **P11.** Persistence across a controller restart.
+
+`run-s0.sh`, `run-s1.sh` and `run-s2.sh` are unchanged and remain separate gates (0014 D13).
+
 ## Layout
 
 - `Reset.json`: the S2 controller's reset file, installed as `/nvram/Reset.json`. `run-s2.sh`: the S2 harness.
@@ -247,11 +284,14 @@ when check 5r failed or the run could not happen (for example, the filter could 
   repository as build context. The runtime stage
   is `debian:bookworm-slim` with both binaries. All three share Debian bookworm, so the glibc matches.
   `Dockerfile.dockerignore` trims the build context.
+- `run-phase-a.sh`: the Phase A Docker checks (0014 D11, D13, erratum E8), using `HARNESS_MODE=s2a` and
+  the `relay` profile to start node3.
 - `entrypoint.sh`: runs `ieee1905` in a restart loop (logging to `$LOG_DIR/ieee1905.log`, pid in
   `ieee1905.pid`), then, in `HARNESS_MODE=s0` (default), execs the probe; in `s1` and `s2` it runs the role supervisor
   described above (it writes `role.ready` after it has created `role.stop`, and `role.stopped` whenever it is idle with `role.stop` present). `role-ctl.sh` is the control script
-  of that supervisor. Environment: `HARNESS_MODE` (`s0`,
-  `s1` or `s2`), `ROLE` (`agent` or `controller`, required), `IFACE`
+  of that supervisor. In `s2a` on the controller it installs the Phase A reset file and creates
+  `/run/em-admin` before supervision. Environment: `HARNESS_MODE` (`s0`, `s1`, `s2` or `s2a`), `ADMIN_GROUP`
+  (default `emadmin`, used by the `s2a` controller), `ROLE` (`agent` or `controller`, required), `IFACE`
   (default `eth0`), `CONTROL_PATH`, `DATA_PATH`, `LOG_DIR` (default `/var/log/s0`) and `FIFO` (default
   `/run/s0/probe.fifo`). The socket defaults are upstream's per role: agent `/tmp/al_control_socket` and
   `/tmp/al_data_socket`, controller `/tmp/al_em_ctrl_control_socket` and `/tmp/al_em_ctrl_data_socket`.

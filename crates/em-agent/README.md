@@ -124,7 +124,9 @@ submitted`, `Topology Query answered` (controller), `topo_synchronized` (radio),
 `restart discovery` (reason `no M2 within 10 s of M1`, `onewifi_cb timeout` or
 `cfg_renew timeout`), `renew accepted` (radio, band), `renew skips a radio in this state` (radio,
 state), `renew ignored: no radio can renew` (band), `platform
-applied a radio configuration` (radio, bss). `dev_init submitted` is logged for each
+  applied a radio configuration` (radio, bss, ssids). `ssids` lists the applied SSIDs in order,
+  rendered with `escape_debug` and comma as `\x2c`; no passphrase is logged (erratum E8 item 2).
+  `dev_init submitted` is logged for each
 `dev_init`, so a recovery shows as a second line.
 
 ## Running (note 0012 D4, D7, D9)
@@ -132,11 +134,12 @@ applied a radio configuration` (radio, bss). `dev_init submitted` is logged for 
 ```sh
 cargo run -p em-agent --release -- \
     --control /tmp/al_control_socket --data /tmp/al_data_socket \
-    --radio 02:00:00:00:01:01,0 --radio 02:00:00:00:01:02,1 --profile 3
+    --radio 02:00:00:00:01:01,0 --radio 02:00:00:00:01:02,1,5 --profile 3
 ```
 
-- `--radio <ruid>,<band>`: repeatable, at least one. Band `0` = 2.4 GHz, `1` = 5 GHz,
-  `2` = 60 GHz, `3` = 6 GHz.
+- Supply at least one `--radio <ruid>,<band>[,<max_bss>]` (erratum E8 item 1). Band `0` is 2.4 GHz, `1` is 5 GHz,
+  `2` is 60 GHz, and `3` is 6 GHz. Each radio advertises its own BSS limit in M1. The optional
+  `max_bss` is an integer from 1 to 15 and defaults to 4.
 - `--control` and `--data`: the AL-SAP sockets; the defaults are upstream's agent paths
   (`/tmp/al_control_socket`, `/tmp/al_data_socket`).
 - `--profile <2|3>`: default 3. A port test switch; upstream always sends 3.

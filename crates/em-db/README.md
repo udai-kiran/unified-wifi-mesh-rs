@@ -157,5 +157,6 @@ tests inject failures at each step.
 - The path loader still opens and reads FIFOs. A FIFO with no writer or with a writer that
   stays open can block startup. The regular-file check runs after the read, and sectionless
   files retain their existing behavior (0014 D1/D12).
-- The tests here check the D3 fixture with the Rust reader only. The upstream reader check is
-  part of the Phase A Docker checks (Stage 3 brief 8, D11).
+- The tests here check the D3 fixture with the Rust reader only. The upstream reader check moved to
+  Stage 4 by user decision (erratum E8 item 7). `tests/docker_fixture.rs` pins
+  `docker/Reset-phase-a.json` as loadable (erratum E8 item 8).

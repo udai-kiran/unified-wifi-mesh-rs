@@ -959,8 +959,119 @@ All items need the section. D16 leaves M1 to M12 open; the implementation takes 
     indefinitely, and because the probe runs before the stop future is polled it does not react to SIGTERM until
     the connect returns. Needs a hung controller on the same path; a bounded probe is an open follow-up.
 
+### E8 (2026-12-05): D11 Phase A Docker checks as implemented (Stage 3 brief 8)
+
+`docker/run-phase-a.sh` runs the Phase A checks of D11 with the real binaries over the real `ieee1905-rs` daemon. It uses three
+nodes: agent A (`02:42:c0:a8:65:02`, a 2.4 GHz and a 5 GHz radio), the controller, and agent B (`02:42:c0:a8:65:04`, a 2.4 GHz
+radio with `max_bss` 5 and a 5 GHz radio). The reset file is `docker/Reset-phase-a.json`, with profiles `home` and `five`, a
+discovery timeout of 60 s, `admin_uid` 1000 and `admin_group` `emadmin`. The run uses `HARNESS_MODE=s2a`, and node3 gets
+`RELAY_HARNESS_MODE=s2a`. `run-s0`, `run-s1` and `run-s2` keep their own files and modes (D13).
+
+The checks, labelled P1 to P11 in the script and in STATUS:
+
+- **P1:** `/run/em-admin` is `2750 root emadmin` and the socket is `660 root emadmin`.
+- **P2:** discovered devices are gated: every M2 is a Tear Down and no BSS is applied before approval.
+- **P3:** approve A through `em-cli` with no controller restart.
+- **P4:** the discovery timeout makes B AutoRejected, and that is saved.
+- **P5:** reject.
+- **P6:** a lost approval wake is recovered.
+- **P7:** five BSSs on one radio cross fragmentation.
+- **P8:** every SSID either agent applied is in its profile (closes S2-12).
+- **P9:** revoke, with Tear Down and the rotation warning.
+- **P10:** authorization by UID and group.
+- **P11:** decisions survive a controller restart.
+
+The script waits until each radio's latest applied SSIDs are the expected ones, and until the agent and the controller have
+both logged `topo_synchronized` after that apply (the controller's line is compared by time, the agent's by line
+number). A synchronization of the old configuration therefore cannot satisfy the wait (see item 11).
+
+Items 1 to 12:
+
+1. **A five-BSS radio.** The fake agent advertises a per-radio `max_bss` from an optional third field,
+   `--radio <ruid>,<band>[,<max_bss>]`. The value runs from 1 to 15 and defaults to 4, as before. Fake BSSIDs take, in order,
+   the high nibbles of the first octet other than the radio's own, so up to 15 BSSIDs per radio are distinct from each
+   other and from the radio MAC for any RUID (`crates/em-agent/src/platform.rs`, `fake_bssid`). There is no new fixed cap.
+   Limit, as before this erratum: two radios whose RUIDs differ only in that nibble can share BSSIDs or be given each
+   other's MAC as a BSSID. The harness RUIDs differ in the last octet. `FakePlatform::with_radio_max_bss` does not check
+   the 1 to 15 range; only `--radio` does.
+2. **Checked by SSID.** M2 settings are encrypted on the wire, so a capture cannot show them. The agent's
+   `platform applied a radio configuration` line gains `ssids=`: the applied SSIDs in order, each rendered with
+   `escape_debug` and with `,` as `\x2c`. No passphrase is logged.
+   - The fake platform does not apply a Tear Down M2, so P2 proves only that no BSS was applied before approval: every
+     applied line before approval must read `bss=0 ssids=`. P8 also requires the number of SSIDs to equal `bss=`, so a
+     BSS with an empty SSID cannot pass as a Tear Down.
+   - That a Tear Down M2 carries an empty SSID and network key is pinned in `em-core`
+     (`admission_tear_down_matches_empty_haul_order_selection`).
+3. **The lost wake.** A `tc` drop on the controller's 1905 egress, held for under 4 s, removes the first Renews. No new
+   controller switch is added. P6 proves the loss:
+   - the 0x893a filter's own drop counter is above zero;
+   - the controller logged at least one Renew to B before the removal started;
+   - agent B logged no Renew handling (`renew accepted`, `refused` or `ignored`) before then;
+   - B's first Renew handling comes no earlier than the first Renew the controller sent after the removal started.
+
+   The logs cannot name which CMDU B handled, so an original Renew held back in the daemon for longer than the block
+   would also pass; the checks rule out any Renew handled during the block.
+
+   In the final runs the block lasted 1.8 s: 2 Renews were dropped, and the next one reached B 0.36 s after removal.
+4. **The admin directory.** The Docker entrypoint stands in for the init script of D16:
+   - It creates `/run/em-admin` as `root:$ADMIN_GROUP` (default `emadmin`) with mode 2750, and refuses to start unless
+     `stat` shows exactly `2750 root <group>`.
+   - It installs the Phase A file at mode 0600 (D13), and only when the file is absent. A fresh harness container gets the
+     pristine file, and a restarted container keeps its saved decisions. The copy goes to a temporary file that is then
+     renamed, so an interrupted first start cannot leave a truncated file behind. A failed install stops the container.
+   - `admin_group` reaches the entrypoint as an environment variable, because the entrypoint does not parse JSON.
+   - The image holds three test accounts: uid 1000 (the admin, in the group), uid 1001 (in the group, not the admin) and
+     uid 1002 (outside the group).
+5. **Save failures stay in unit tests.** "Save failures before and after rename" are covered by the brief 7 unit and binary
+   tests. Root in a container bypasses directory permissions, so Docker cannot produce these failures without new privileges.
+6. **The mismatch check (user, 2026-12-05).** "A mismatch that recovers on an M1 from a non-first radio" is not a Docker
+   check. The fake agent cannot report a wrong SSID, and producing an M1 from one chosen radio would need test-only switches
+   in the shipped binary. The S2-08 `em-ctrl` unit tests keep pinning the behaviour.
+7. **The upstream reader (user, 2026-12-05).** Running the D3 fixture through upstream's `decode_config_reset` moves to
+   Stage 4, which builds upstream in Docker for interop.
+8. **The harness file is pinned.** `crates/em-db/tests/docker_fixture.rs` pins `docker/Reset-phase-a.json` as loadable
+   (`load_config_str`) and under 4031 octets, so the harness file cannot drift from the loader.
+9. **Defect found by P10, and fixed.**
+   - E7's admin task checked the peer UID before reading, and closed the stream after writing `forbidden`. `em-cli` always
+     sends its request line first, and an `AF_UNIX` close with unread data resets the peer. An unauthorized user therefore
+     saw `Connection reset by peer` (exit 3) instead of `forbidden` (exit 1). The same reset could follow any error reply
+     written before the whole input was read, such as `bad-request` for an over-long line.
+   - The fix: a reply is written and the write side half-closed; then the unread input is discarded, up to 64 KiB within
+     the 2 s read limit, and the stream is closed. The discarded bytes are never parsed, so unauthorized input is still not
+     decoded.
+   - The discard runs in its own set of at most 16 tasks, which does not count toward the 4-connection limit. Otherwise a
+     group member that keeps its write side open could hold every slot for 2 s at a time. With 16 drains running, a stream
+     is closed without a drain.
+   - E7's unit test missed the defect because its unauthorized client sent no request. Three tests now cover it:
+     `unauthorized_peer_with_a_request_gets_the_forbidden_reply`, `over_long_request_gets_the_bad_request_reply` and
+     `lingering_peers_do_not_block_an_authorized_request`. Each fails when its part of the fix is removed.
+10. **Fragmentation is a gate.** P7 requires the controller's daemon to log `CMDU fragment sent fragment=1` for B's AL MAC
+    within 1 s of the controller's `m2s=5` line. The daemon log does not carry the MID, so another fragmented CMDU to B
+    in the same second would also satisfy the gate. The five-M2 CMDU went out as fragments 0 to 2. P7 also requires the controller's `m2s=5`, and the
+    agent's `bss=5` with all five SSIDs applied in list order.
+11. **Found by the run, kept open: a Topology Query in the Renew gap.** `renew accepted` only submits the `cfg_renew`
+    command (`crates/em-agent/src/s2.rs`). The radios enter `autoconfig_renew_pending` when the command activates, about one
+    tick later.
+    - A Topology Query that lands in that gap is answered with the pre-Renew BSSs. Both sides then log `topo_synchronized`
+      for the old configuration, which E5 item 5 (`query-waits-for-renew`) means to prevent.
+    - In the observed run the `cfg_renew` still ran, and A ended correctly configured about 1 s later. The controller's
+      wake retry and the D6 MID rule bound the effect.
+    - Closing the gap (ignore Queries from `renew accepted` until the command activates) is a Stage 3 follow-up for
+      `em-agent`.
+12. **Limits.**
+    - P11 checks the decisions after a restart, not the agents. An agent synchronized before the restart keeps its
+      networks, and the controller has no radio nodes to wake (the 0014 restart-gap follow-up).
+    - The Docker accounts stand in for a real init script, and the image does not exercise a non-default `admin_group`.
+    - P2 reads the logs up to markers taken before its checks run; an apply logged between those markers and the
+      approval is checked only by P8, against the device's profile.
+    - If the forced `tc` cleanup at the end of a failed run also fails, the script still reads logs before the EXIT trap
+      retries; a stalled Docker daemon can delay that retry.
+    - Codex review round 3 raised these limits and the wording of items 1, 3 and 10; they were documented, not fixed.
+
 ## Revision history
 
+- Erratum E8 (2026-12-05): D11 Phase A Docker checks as implemented (Stage 3 brief 8); items 6 and 7 decided by the user;
+  the admin reply reset found by the run is fixed; Codex review rounds 1 and 2 fixes folded in.
 - Erratum E7 (2026-12-05): D16 as implemented (Stage 3 brief 7); M1 to M11 accepted by the user, M12 decided by the user.
 
 - Erratum E6 (2026-12-04): D17's per-device retry and wake as implemented in `em-ctrl` (Stage 3 brief 6); L1 to L4, accepted by the user.
