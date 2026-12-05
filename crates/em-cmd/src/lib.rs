@@ -6,6 +6,8 @@
 //! [`CommandView`]. See design note 0012 D10.
 
 use em_types::{FreqBand, MacAddr};
+/// Local admin protocol types and wire codec.
+pub mod admin;
 
 /// Identifies an AL or radio node, including when they share a MAC address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

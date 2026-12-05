@@ -29,6 +29,8 @@ use crate::rules::{CtrlNodes, CtrlRules};
 use crate::wake::Wake;
 
 mod actor;
+mod admin;
+mod admin_io;
 mod admission;
 pub mod cli;
 mod networks;
@@ -36,7 +38,7 @@ mod rules;
 mod s2;
 mod wake;
 
-pub use actor::{ActorError, CtrlConfig, run};
+pub use actor::{ActorError, AdminConfig, CtrlConfig, run};
 
 /// The most peer models the core keeps. Upstream keeps them without limit. S2 keeps
 /// the map in memory and persists nothing (0012 D3, 0013 D2).
@@ -152,6 +154,8 @@ pub struct CtrlCore<R: RandomSource = ProductionRandom> {
     /// The admission gate; `None` when the reset file has no `em-rs:Config` section, in which case
     /// there is no gate (0014 D14).
     admission: Option<Admissions>,
+    /// Source bytes and save state for the admin interface (0014 D16).
+    admin_store: Option<admin::AdminStore>,
     /// The device profiles in file order, used by the per-device M2 selection (0014 D5).
     profiles: Vec<(String, em_db::DeviceProfile)>,
     /// With the admission gate on, the SSIDs the last M2 to each radio carried and the M1 nonce
@@ -220,6 +224,7 @@ impl<R: RandomSource> CtrlCore<R> {
             model_order: VecDeque::new(),
             networks: Networks::new(networks),
             admission: None,
+            admin_store: None,
             profiles: Vec::new(),
             sent_m2: SortedVecMap::new(),
             query_mids: SortedVecMap::new(),
@@ -351,7 +356,7 @@ impl<R: RandomSource> CtrlCore<R> {
         std::mem::take(&mut self.outbox)
     }
 
-    /// The earliest instant at which [`Self::tick`] has work, if any.
+    /// The earliest instant at which the core has timer work or a save retry, if any.
     #[must_use]
     pub fn next_deadline(&self) -> Option<Instant> {
         let radio_work = if self.registered {
@@ -368,6 +373,9 @@ impl<R: RandomSource> CtrlCore<R> {
             radio_work,
             self.wake_deadline(),
             admission,
+            self.admin_store
+                .as_ref()
+                .and_then(admin::AdminStore::retry_deadline),
         ]
         .into_iter()
         .flatten()

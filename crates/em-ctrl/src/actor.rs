@@ -7,9 +7,9 @@
 //!
 //! # Stop
 //!
-//! `TransportIo` has one application channel. The controller has no platform, so the channel
-//! carries nothing ([`Infallible`]): a future, polled in the same task as the loop, drops the
-//! channel's sender when `stop` completes, and the closed channel is the stop signal.
+//! The `TransportIo` application channel accepts admin requests and save completions (0014 D16,
+//! erratum E7 M7, M8). A future polled in the same task as the loop drops the channel's sender
+//! when `stop` completes, and the closed channel is the stop signal.
 //!
 //! # Link changes
 //!
@@ -17,24 +17,51 @@
 //! tells it the difference in order ([`link_changes`]). A reconnect always gives `unregistered()`
 //! before `registered()`, even if the loop never saw the state in between (0016 D5).
 
-use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
+use std::io;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use em_cmd::admin::AdminReply;
+use em_db::{WriteError, WriteOutcome};
 use em_dm::NetworkSsidInfo;
 use em_transport::{
     IoAction, IoEvent, LinkState, LoopApp, OutboundSdu, Role, Sdu, TransportConfig, TransportError,
     TransportHandler, TransportIo, TransportPolicy,
 };
 use em_types::MacAddr;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
+use crate::admin::SaveJob;
+use crate::admin_io::{self, AdminInput};
 use crate::{AlMacChanged, CtrlCore, Frame};
 
 /// Maximum read services per pass (0016 D3b, 0019 R2).
 const READ_BUDGET: usize = 64;
+
+/// Capacity for queued admin requests and save completions (0014 D16, erratum E7 M7, M8).
+const ADMIN_CHANNEL: usize = 8;
+
+/// The local admin listener and reset-file save inputs (0014 D16).
+pub struct AdminConfig {
+    /// Path to bind the local admin socket.
+    pub socket: PathBuf,
+    /// Path to the reset file to save.
+    pub reset_file: PathBuf,
+    /// Exact loaded reset-file bytes used to detect external edits before saving.
+    pub source: Vec<u8>,
+}
+
+impl fmt::Debug for AdminConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AdminConfig")
+            .field("socket", &self.socket)
+            .field("reset_file", &self.reset_file)
+            .field("source_len", &self.source.len())
+            .finish_non_exhaustive()
+    }
+}
 
 /// What the controller needs.
 #[derive(Debug)]
@@ -48,6 +75,8 @@ pub struct CtrlConfig {
     /// The reset file's `em-rs:Config` section, when present; it turns on the admission gate
     /// (0014 D3, D14). `None` keeps today's behaviour.
     pub policy: Option<em_db::Policy>,
+    /// Local admin interface, used only when `policy` is `Some` (0014 D16).
+    pub admin: Option<AdminConfig>,
     /// The test-only switch that drops the first M2's hand-off (0013 D10).
     pub drop_first_m2: bool,
 }
@@ -59,6 +88,14 @@ pub enum ActorError {
     AlMacChanged(AlMacChanged),
     /// The transport ended with an error, for example a rejected registration.
     Transport(TransportError),
+    /// Setting up the admin socket is fatal with the policy section present
+    /// (0014 D16, erratum E7 M12).
+    AdminSocket {
+        /// The socket path the controller tried to set up.
+        path: PathBuf,
+        /// The underlying filesystem or socket error.
+        source: io::Error,
+    },
 }
 
 impl fmt::Display for ActorError {
@@ -66,6 +103,9 @@ impl fmt::Display for ActorError {
         match self {
             Self::AlMacChanged(error) => write!(f, "{error}"),
             Self::Transport(error) => write!(f, "transport ended: {error}"),
+            Self::AdminSocket { path, source } => {
+                write!(f, "admin socket {}: {source}", path.display())
+            }
         }
     }
 }
@@ -75,6 +115,7 @@ impl std::error::Error for ActorError {
         match self {
             Self::AlMacChanged(error) => Some(error),
             Self::Transport(error) => Some(error),
+            Self::AdminSocket { source, .. } => Some(source),
         }
     }
 }
@@ -122,6 +163,12 @@ struct CtrlApp {
     /// The application channel is closed: the stop signal, until the application source serves it.
     application_closed: bool,
     application_ready: bool,
+    /// The input received for the next application turn (0014 D16, erratum E7 M7, M8).
+    app_input: Option<AdminInput>,
+    /// The request that will be answered after its save (0014 D16, erratum E7 M7, M8).
+    awaiting_save: Option<oneshot::Sender<AdminReply>>,
+    /// Hands writes to the admin socket task (0014 D16, erratum E7 M7, M8).
+    save_out: Option<mpsc::UnboundedSender<SaveJob>>,
     /// The stop signal was served: the role gets no further input.
     stopping: bool,
     /// A registration returned a different AL MAC: the loop ends at once.
@@ -129,7 +176,8 @@ struct CtrlApp {
 }
 
 impl CtrlApp {
-    fn new(role: CtrlCore, now: Instant) -> Self {
+    /// Builds the actor with an optional save dispatcher (0014 D16, erratum E7 M7, M8).
+    fn new(role: CtrlCore, now: Instant, save_out: Option<mpsc::UnboundedSender<SaveJob>>) -> Self {
         let handler = TransportHandler::new(TransportPolicy::easymesh(), now);
         Self {
             role,
@@ -139,6 +187,9 @@ impl CtrlApp {
             application_closed: false,
             // The application source arms the first receive in the first pass.
             application_ready: true,
+            app_input: None,
+            awaiting_save: None,
+            save_out,
             stopping: false,
             fatal: None,
         }
@@ -221,15 +272,68 @@ impl CtrlApp {
         }
     }
 
+    /// Serves the stop signal or one admin input (0014 D16, erratum E7 M7, M8).
     fn serve_application(&mut self, now: Instant, actions: &mut Vec<IoAction>) {
         self.application_ready = false;
         if self.application_closed {
             self.stopping = true;
             self.handler.stop(now, actions);
+            drop(self.app_input.take());
             // No receive is armed again.
             return;
         }
+        if let Some(input) = self.app_input.take().filter(|_| self.role_is_active()) {
+            match input {
+                AdminInput::Request { request, reply } => {
+                    let step = self.role.admin_request(request, now);
+                    self.send_frames(now, step.frames);
+                    if let Some(answer) = step.reply {
+                        let _ = reply.send(answer);
+                    } else if let Some(job) = step.save {
+                        self.awaiting_save = Some(reply);
+                        self.dispatch_save(job, now);
+                    }
+                }
+                AdminInput::Saved { job, result } => self.finish_save(job, result, now),
+            }
+        }
         actions.push(IoAction::RecvApp);
+    }
+
+    /// Hands off a save or completes it immediately if the task is unavailable
+    /// (0014 D16, erratum E7 M7, M8).
+    fn dispatch_save(&mut self, job: SaveJob, now: Instant) {
+        let job = if let Some(sender) = &self.save_out {
+            match sender.send(job) {
+                Ok(()) => return,
+                Err(error) => error.0,
+            }
+        } else {
+            job
+        };
+        self.finish_save(
+            job,
+            Err(WriteError::Write(io::Error::other("no save task"))),
+            now,
+        );
+    }
+
+    /// Routes a save's frames and any reply to the waiting request (0014 D16, erratum E7 M7, M8).
+    fn finish_save(
+        &mut self,
+        job: SaveJob,
+        result: Result<WriteOutcome, WriteError>,
+        now: Instant,
+    ) {
+        let (reply, frames) = self.role.save_finished(job, result, now);
+        self.send_frames(now, frames);
+        if let Some(reply) = reply {
+            if let Some(waiter) = self.awaiting_save.take() {
+                let _ = waiter.send(reply);
+            } else {
+                tracing::warn!("save produced a reply without a waiting admin request");
+            }
+        }
     }
 
     fn serve_received(&mut self, now: Instant) {
@@ -246,12 +350,15 @@ impl CtrlApp {
     }
 }
 
-impl LoopApp<Infallible> for CtrlApp {
-    fn on_event(&mut self, event: IoEvent<Infallible>) {
+impl LoopApp<AdminInput> for CtrlApp {
+    fn on_event(&mut self, event: IoEvent<AdminInput>) {
         match event {
             IoEvent::Transport(event) => self.handler.on_event(event),
-            // The channel carries no values.
-            IoEvent::App(never) => match never {},
+            IoEvent::App(input) => {
+                debug_assert!(self.app_input.is_none());
+                self.app_input = Some(input);
+                self.application_ready = true;
+            }
             IoEvent::AppClosed => {
                 self.application_closed = true;
                 self.application_ready = true;
@@ -315,6 +422,12 @@ impl LoopApp<Infallible> for CtrlApp {
             self.serve_role_timer(now);
             self.sync_link();
         }
+        // Timeouts and retries may queue saves (0014 D15, D16, erratum E7 M10).
+        if self.role_is_active() && !self.finished() {
+            if let Some(job) = self.role.poll_save(now) {
+                self.dispatch_save(job, now);
+            }
+        }
     }
 
     fn has_ready_source(&self) -> bool {
@@ -342,7 +455,7 @@ impl LoopApp<Infallible> for CtrlApp {
 /// Drops the application channel's sender when `stop` completes: that closes the channel, which
 /// is the loop's stop signal.
 async fn close_application_on_stop(
-    sender: mpsc::Sender<Infallible>,
+    sender: mpsc::Sender<AdminInput>,
     stop: impl Future<Output = ()>,
 ) {
     stop.await;
@@ -354,10 +467,12 @@ async fn close_application_on_stop(
 ///
 /// A stop closes the application channel; the loop then runs the transport's stop: queued
 /// frames are written for at most 900 ms, then the sockets stay open for 100 ms (0016 D3b).
+/// The admin socket path stays in place on exit. The next start removes the stale socket
+/// before binding (0014 D16).
 ///
 /// # Errors
 ///
-/// [`ActorError`] when the controller ends without a stop request.
+/// [`ActorError`] when admin socket setup fails or the controller ends without a stop request.
 ///
 /// # Panics
 ///
@@ -367,22 +482,61 @@ async fn close_application_on_stop(
     reason = "0016 U27: the loop run reads the production clock once, as the loop's start time"
 )]
 pub async fn run(config: CtrlConfig, stop: impl Future<Output = ()>) -> Result<(), ActorError> {
-    let (sender, application_events) = mpsc::channel(1);
-    let transport_config =
-        TransportConfig::new(config.control_path, config.data_path, Role::Controller);
-    let mut io = TransportIo::new(&transport_config, application_events);
+    let (sender, application_events) = mpsc::channel::<AdminInput>(ADMIN_CHANNEL);
     let now = tokio::time::Instant::now().into_std();
     let mut role = CtrlCore::new(config.networks, config.drop_first_m2);
+    let admin_uid = config
+        .policy
+        .as_ref()
+        .and_then(|policy| policy.admission.admin_uid);
+    let admin = match (config.policy.is_some(), config.admin) {
+        (true, admin) => admin,
+        (false, admin) => {
+            if admin.is_some() {
+                tracing::info!("admin interface is off without an em-rs:Config section");
+            }
+            None
+        }
+    };
     if let Some(policy) = config.policy {
         role = role.with_policy(policy);
     }
-    let mut app = CtrlApp::new(role, now);
+    let (mut app, admin_task) = if let Some(admin) = admin {
+        let listener = match admin_io::bind(&admin.socket) {
+            Ok(listener) => listener,
+            Err(source) => {
+                return Err(ActorError::AdminSocket {
+                    path: admin.socket,
+                    source,
+                });
+            }
+        };
+        tracing::info!(socket = %admin.socket.display(), "admin interface listening");
+        role = role.with_reset_source(admin.source);
+        let (save_tx, save_rx) = mpsc::unbounded_channel();
+        (
+            CtrlApp::new(role, now, Some(save_tx)),
+            Some((listener, save_rx, admin.reset_file)),
+        )
+    } else {
+        (CtrlApp::new(role, now, None), None)
+    };
+    let transport_config =
+        TransportConfig::new(config.control_path, config.data_path, Role::Controller);
+    let mut io = TransportIo::new(&transport_config, application_events);
 
-    // Both futures run in this task. The stop future ends at the stop; the loop goes on until
-    // the transport has finished, so only the loop ends this block.
+    // One async block holds the two companion variants and preserves their conditional Send.
+    // Both the companion and the loop run in this task. The companion closes the application
+    // channel on stop, and the loop continues until the transport finishes.
     {
         let event_loop = em_transport::run_loop(&mut io, &mut app);
-        let closer = close_application_on_stop(sender, stop);
+        let closer = async move {
+            if let Some((listener, saves, reset_file)) = admin_task {
+                admin_io::serve(listener, sender, saves, reset_file, admin_uid, stop).await;
+            } else {
+                close_application_on_stop(sender, stop).await;
+            }
+        };
         tokio::pin!(event_loop, closer);
         let mut waiting_for_stop = true;
         loop {
@@ -435,14 +589,14 @@ pub async fn run(config: CtrlConfig, stop: impl Future<Output = ()>) -> Result<(
     reason = "0016 U27: actor tests use the real clock and OS randomness"
 )]
 mod tests {
-    use std::convert::Infallible;
     use std::time::Duration;
 
+    use em_cmd::admin::{AdminReply, AdminRequest, ErrorCode, Outcome};
     use em_core::MsgIdCounter;
     use em_core::configuration::build_search;
     use em_core::wsc::{self, Identity, M1Params, Session};
     use em_crypto::rand::OsRandom;
-    use em_db::load_reset_str;
+    use em_db::{DeviceState, WriteOutcome, load_config_str, load_reset_str};
     use em_msg::bodies::{
         ApRadioAdvancedCapabilities, ApRadioBasicCapabilities, BasicOperatingClass,
         Profile2ApCapability,
@@ -452,8 +606,11 @@ mod tests {
         TransportOutcome, TransportPolicy,
     };
     use em_types::{FreqBand, MacAddr};
+    use tokio::sync::{mpsc, oneshot};
 
     use super::{CtrlApp, LinkChange, link_changes};
+    use crate::admin::SaveJob;
+    use crate::admin_io::AdminInput;
     use crate::{CtrlCore, PROTO_IDLE};
 
     use std::time::Instant;
@@ -467,6 +624,21 @@ mod tests {
     const RESET: &str = r#"{"wfa-dataelements:Reset": {"NetworkSSIDList": [
       {"SSID": "front", "PassPhrase": "front-pass", "Band": ["5"], "Enable": true,
        "HaulType": ["Fronthaul"], "AuthType": "WPA2 Personal"}]}}"#;
+
+    /// A gated reset with one profile and the minimum discovery timeout (0014 D16,
+    /// erratum E7 M7, M8).
+    const ADMIN_RESET: &str = r#"{
+      "em-rs:Config": {
+        "version": 1,
+        "device_profiles": {"front": {"bands": {"5": ["front"]}}},
+        "devices": {},
+        "admission": {"shared_with_upstream": false, "discovery_timeout_secs": 60}
+      },
+      "wfa-dataelements:Reset": {"NetworkSSIDList": [
+        {"SSID": "front", "PassPhrase": "front-pass", "Band": ["5"], "Enable": true,
+         "HaulType": ["Fronthaul"], "AuthType": "WPA2 Personal"}
+      ]}
+    }"#;
 
     fn linked(session: u64, al_mac: Option<MacAddr>) -> LinkState {
         LinkState { session, al_mac }
@@ -529,6 +701,8 @@ mod tests {
     struct Rig {
         app: CtrlApp,
         now: Instant,
+        /// Captures writes that the actor dispatches (0014 D16, erratum E7 M7, M8).
+        saves: Option<mpsc::UnboundedReceiver<SaveJob>>,
     }
 
     impl Rig {
@@ -544,8 +718,46 @@ mod tests {
 
         fn with_role(role: CtrlCore) -> Self {
             let now = Instant::now();
-            let app = CtrlApp::new(role, now);
-            Self { app, now }
+            let app = CtrlApp::new(role, now, None);
+            Self {
+                app,
+                now,
+                saves: None,
+            }
+        }
+
+        /// Loads a gated reset and captures the save jobs (0014 D16, erratum E7 M7, M8).
+        fn with_admin(reset: &str) -> Self {
+            let config = load_config_str(reset).unwrap();
+            let bytes = config.source().to_vec();
+            let role = CtrlCore::new(config.networks, false)
+                .with_policy(config.policy.unwrap())
+                .with_reset_source(bytes);
+            let (save_out, saves) = mpsc::unbounded_channel::<SaveJob>();
+            let now = Instant::now();
+            Self {
+                app: CtrlApp::new(role, now, Some(save_out)),
+                now,
+                saves: Some(saves),
+            }
+        }
+
+        /// Delivers an admin request with a reply channel (0014 D16, erratum E7 M7, M8).
+        fn request(&mut self, request: AdminRequest) -> oneshot::Receiver<AdminReply> {
+            let (reply, receiver) = oneshot::channel();
+            self.event(IoEvent::App(AdminInput::Request { request, reply }));
+            receiver
+        }
+
+        /// Takes the only dispatched save job (0014 D16, erratum E7 M7, M8).
+        fn take_save(&mut self) -> SaveJob {
+            let saves = self.saves.as_mut().unwrap();
+            let job = saves.try_recv().unwrap();
+            assert!(matches!(
+                saves.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+            job
         }
 
         /// One pass at the current time; returns the actions it produced.
@@ -555,7 +767,7 @@ mod tests {
             actions
         }
 
-        fn event(&mut self, event: IoEvent<Infallible>) {
+        fn event(&mut self, event: IoEvent<AdminInput>) {
             self.app.on_event(event);
         }
 
@@ -697,6 +909,129 @@ mod tests {
         actions
             .iter()
             .any(|action| matches!(action, IoAction::Transport(TransportIoAction::Write(_))))
+    }
+
+    /// A read-only request is answered during its application turn (0014 D16, erratum E7 M7, M8).
+    #[test]
+    fn list_request_is_answered_in_the_pass() {
+        let mut rig = Rig::with_admin(ADMIN_RESET);
+        assert!(rig.pass().contains(&IoAction::RecvApp));
+        let mut reply = rig.request(AdminRequest::List { state: None });
+        assert!(rig.pass().contains(&IoAction::RecvApp));
+        assert!(matches!(reply.try_recv(), Ok(AdminReply::Devices(rows)) if rows.is_empty()));
+    }
+
+    /// Approval of an unknown agent waits for its save (0014 D16, erratum E7 M7, M8).
+    #[test]
+    fn approve_replies_only_after_its_save_finishes() {
+        let mut rig = Rig::with_admin(ADMIN_RESET);
+        rig.register(AL_MAC);
+        let mut reply = rig.request(AdminRequest::Approve {
+            al_mac: AGENT,
+            profile: "front".to_owned(),
+            name: None,
+        });
+        rig.pass();
+        assert_eq!(reply.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        let job = rig.take_save();
+
+        rig.event(IoEvent::App(AdminInput::Saved {
+            job,
+            result: Ok(WriteOutcome::Durable),
+        }));
+        rig.pass();
+        assert_eq!(
+            reply.try_recv(),
+            Ok(AdminReply::Done(Outcome::Changed {
+                rotate: false,
+                durable: true
+            }))
+        );
+    }
+
+    /// An unavailable save task fails the request in the same pass (0014 D16, erratum E7 M7, M8).
+    #[test]
+    fn a_save_with_no_save_task_fails_at_once() {
+        let mut rig = Rig::with_admin(ADMIN_RESET);
+        rig.app.save_out = None;
+        rig.pass();
+        let mut reply = rig.request(AdminRequest::Approve {
+            al_mac: AGENT,
+            profile: "front".to_owned(),
+            name: None,
+        });
+        rig.pass();
+        assert_eq!(
+            reply.try_recv(),
+            Ok(AdminReply::Error(ErrorCode::SaveFailed))
+        );
+    }
+
+    /// The pass dispatches the save queued by the discovery timer (0014 D16, erratum E7 M7, M8, M10).
+    #[test]
+    fn a_discovery_timeout_is_saved_by_the_pass() {
+        let mut rig = Rig::with_admin(ADMIN_RESET);
+        rig.register(AL_MAC);
+        rig.receive_search();
+        let search = rig.pass();
+        rig.finish_writes(&search);
+
+        rig.advance(Duration::from_secs(61));
+        rig.pass();
+        let job = rig.take_save();
+        let saved = load_config_str(std::str::from_utf8(&job.bytes).unwrap()).unwrap();
+        assert!(
+            saved.policy.unwrap().devices.iter().any(|device| {
+                device.al_mac == AGENT && device.state == DeviceState::AutoRejected
+            })
+        );
+    }
+
+    /// A simulated late request loses its reply sender during stop (0014 D16, erratum E7 M7, M8).
+    #[test]
+    fn a_request_after_the_stop_is_dropped() {
+        let mut rig = Rig::with_admin(ADMIN_RESET);
+        rig.register(AL_MAC);
+        rig.event(IoEvent::AppClosed);
+        rig.pass();
+        assert!(rig.app.stopping);
+
+        let mut reply = rig.request(AdminRequest::List { state: None });
+        assert!(!rig.pass().contains(&IoAction::RecvApp));
+        assert_eq!(reply.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+    }
+
+    /// Revoking an onboarded radio writes its Renew while the reply waits for the save
+    /// (0014 D16, erratum E7 M7, M8).
+    #[test]
+    fn revoke_sends_its_renew_in_the_same_pass() {
+        let reset = ADMIN_RESET.replace(
+            r#""devices": {}"#,
+            r#""devices": {"02:00:00:00:00:01": {"state": "approved", "device_profile": "front"}}"#,
+        );
+        let mut rig = Rig::with_admin(&reset);
+        rig.register(AL_MAC);
+        let m2_pass = rig.receive_search_then_m1();
+        assert!(has_write(&m2_pass), "no M2 after the M1");
+        rig.finish_writes(&m2_pass);
+
+        let mut reply = rig.request(AdminRequest::Revoke { al_mac: AGENT });
+        assert!(has_write(&rig.pass()), "no Renew during the revoke pass");
+        assert_eq!(reply.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        let job = rig.take_save();
+
+        rig.event(IoEvent::App(AdminInput::Saved {
+            job,
+            result: Ok(WriteOutcome::Durable),
+        }));
+        rig.pass();
+        assert_eq!(
+            reply.try_recv(),
+            Ok(AdminReply::Done(Outcome::Changed {
+                rotate: true,
+                durable: true
+            }))
+        );
     }
 
     #[test]

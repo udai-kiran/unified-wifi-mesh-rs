@@ -1,0 +1,19 @@
+[package]
+name = "em-cli"
+version = "0.1.0"
+description = "Local admin client for the EasyMesh controller."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "em-cli"
+
+[dependencies]
+em-cmd = { path = "../em-cmd" }
+em-types = { path = "../em-types" }
+
+[lints]
+workspace = true

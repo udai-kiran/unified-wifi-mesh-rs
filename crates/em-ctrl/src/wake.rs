@@ -206,7 +206,6 @@ impl<R: RandomSource> CtrlCore<R> {
     /// Applies an admin decision and wakes the device when the transition asks for it
     /// (0014 D15, D17). The admin requests call it (Stage 3 brief 7): an approve only
     /// after its save, a revoke or reject at once (D16).
-    #[allow(dead_code, reason = "used by the admin requests, Stage 3 brief 7")]
     pub(crate) fn apply_admission(
         &mut self,
         al_mac: MacAddr,

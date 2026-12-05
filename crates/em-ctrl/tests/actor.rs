@@ -120,6 +120,7 @@ fn start_with(service: &FakeService, reset: ResetConfig) -> Running {
         data_path: service.data_path(),
         networks,
         policy,
+        admin: None,
         drop_first_m2: false,
     };
     let (stop, stopped) = oneshot::channel::<()>();
