@@ -33,31 +33,15 @@ pub(crate) enum Event {
     /// An unknown device sent a Search.
     FirstSearch,
     /// Approve the device or change its profile.
-    #[allow(
-        dead_code,
-        reason = "used by the admin requests and the save, Stage 3 brief 7"
-    )]
     Approve {
         /// Index into the policy's device profiles.
         profile: usize,
     },
     /// Reject the device.
-    #[allow(
-        dead_code,
-        reason = "used by the admin requests and the save, Stage 3 brief 7"
-    )]
     Reject,
     /// Revoke the device's approval.
-    #[allow(
-        dead_code,
-        reason = "used by the admin requests and the save, Stage 3 brief 7"
-    )]
     Revoke,
     /// Remove the device's rejection record.
-    #[allow(
-        dead_code,
-        reason = "used by the admin requests and the save, Stage 3 brief 7"
-    )]
     Forget,
     /// The device reached its discovery deadline.
     Timeout,
@@ -166,12 +150,19 @@ pub(crate) enum AdmissionError {
 
 struct Durable {
     al_mac: MacAddr,
-    #[allow(
-        dead_code,
-        reason = "used by the admin requests and the save, Stage 3 brief 7"
-    )]
     name: Option<String>,
     state: State,
+}
+
+/// A pending durable change to include in a save before applying it (0014 D16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Overlay<'a> {
+    /// The device whose record is replaced or appended.
+    pub(crate) al_mac: MacAddr,
+    /// The device's state to save.
+    pub(crate) state: State,
+    /// The new label, or `None` to keep the existing label if present.
+    pub(crate) name: Option<&'a str>,
 }
 
 /// The controller's device approval records, in file and first-contact order (0014 D14, D15).
@@ -239,23 +230,22 @@ impl Admissions {
     }
 
     /// Record a Search from an unknown device and report whether it was added (0014 D15).
+    ///
+    /// Ignore zero and multicast AL MACs because the reset file rejects them as device keys
+    /// (0014 D16, erratum E7).
     pub(crate) fn searched(&mut self, al_mac: MacAddr, now: Instant) -> bool {
+        if al_mac.is_zero() || al_mac.is_multicast() {
+            tracing::warn!(device = %al_mac, "ignoring a Search with a zero or multicast AL MAC");
+            return false;
+        }
         self.apply(al_mac, Event::FirstSearch, now).is_ok()
     }
 
-    /// Apply an approval event and report its effects (0014 D15).
-    pub(crate) fn apply(
-        &mut self,
-        al_mac: MacAddr,
-        event: Event,
-        now: Instant,
-    ) -> Result<Step, AdmissionError> {
+    /// Check an approval event and the decided cap without applying it (0014 D15, D16).
+    pub(crate) fn preview(&self, al_mac: MacAddr, event: Event) -> Result<Step, AdmissionError> {
         let from = self.state(al_mac);
         let step = transition(from, event).map_err(AdmissionError::Invalid)?;
-        let Step::Change { to, save, .. } = step else {
-            return Ok(step);
-        };
-        if is_decided(to)
+        if matches!(step, Step::Change { to, .. } if is_decided(to))
             && !is_decided(from)
             && self
                 .durable
@@ -266,8 +256,22 @@ impl Admissions {
         {
             return Err(AdmissionError::Full);
         }
+        Ok(step)
+    }
 
-        if from == Some(State::Discovered) {
+    /// Apply an approval event and report its effects (0014 D15).
+    pub(crate) fn apply(
+        &mut self,
+        al_mac: MacAddr,
+        event: Event,
+        now: Instant,
+    ) -> Result<Step, AdmissionError> {
+        let step = self.preview(al_mac, event)?;
+        let Step::Change { to, save, .. } = step else {
+            return Ok(step);
+        };
+
+        if self.state(al_mac) == Some(State::Discovered) {
             self.discovered.retain(|&(mac, _)| mac != al_mac);
         }
         match to {
@@ -362,23 +366,76 @@ impl Admissions {
     }
 
     /// Return and clear the pending durable save request (0014 D15).
-    #[allow(
-        dead_code,
-        reason = "used by the admin requests and the save, Stage 3 brief 7"
-    )]
     pub(crate) fn take_save_request(&mut self) -> bool {
         std::mem::take(&mut self.save_pending)
     }
 
+    /// Queue another attempt after a failed save (0014 D16).
+    pub(crate) fn mark_save_needed(&mut self) {
+        self.save_pending = true;
+    }
+
+    /// Iterate over discovered devices in first-contact order (0014 D15).
+    pub(crate) fn discovered(&self) -> impl Iterator<Item = MacAddr> + '_ {
+        self.discovered.iter().map(|&(al_mac, _)| al_mac)
+    }
+
     /// Iterate over the durable records in file order (0014 D15).
-    #[allow(
-        dead_code,
-        reason = "used by the admin requests and the save, Stage 3 brief 7"
-    )]
     pub(crate) fn entries(&self) -> impl Iterator<Item = (MacAddr, Option<&str>, State)> {
+        self.entries_with(None)
+    }
+
+    /// Iterate over durable records in file order with a pending change applied for the save
+    /// (0014 D15, D16).
+    pub(crate) fn entries_with<'a>(
+        &'a self,
+        overlay: Option<Overlay<'a>>,
+    ) -> impl Iterator<Item = (MacAddr, Option<&'a str>, State)> + 'a {
+        let overlay = overlay.filter(|pending| pending.state != State::Discovered);
+        let appended = overlay.filter(|pending| {
+            !self
+                .durable
+                .iter()
+                .any(|device| device.al_mac == pending.al_mac)
+        });
         self.durable
             .iter()
-            .map(|device| (device.al_mac, device.name.as_deref(), device.state))
+            .map(move |device| {
+                let name = device.name.as_deref();
+                match overlay {
+                    Some(pending) if pending.al_mac == device.al_mac => {
+                        (device.al_mac, pending.name.or(name), pending.state)
+                    }
+                    _ => (device.al_mac, name, device.state),
+                }
+            })
+            .chain(appended.map(|pending| (pending.al_mac, pending.name, pending.state)))
+    }
+
+    /// Set the label on an existing durable record as part of the caller's save (0014 D16).
+    pub(crate) fn set_name(&mut self, al_mac: MacAddr, name: String) -> bool {
+        let Some(device) = self
+            .durable
+            .iter_mut()
+            .find(|device| device.al_mac == al_mac)
+        else {
+            return false;
+        };
+        device.name = Some(name);
+        true
+    }
+
+    /// Drop an auto-rejection removed by the save's byte budget (0014 D15, D16).
+    pub(crate) fn remove_auto_rejected(&mut self, al_mac: MacAddr) -> bool {
+        let Some(index) = self
+            .durable
+            .iter()
+            .position(|device| device.al_mac == al_mac && device.state == State::AutoRejected)
+        else {
+            return false;
+        };
+        self.durable.remove(index);
+        true
     }
 }
 
@@ -498,6 +555,160 @@ mod tests {
     }
 
     #[test]
+    fn preview_matches_apply_for_every_state_and_event() {
+        let now = Instant::now();
+        let events = [
+            Event::FirstSearch,
+            Event::Approve { profile: 0 },
+            Event::Approve { profile: 1 },
+            Event::Reject,
+            Event::Revoke,
+            Event::Forget,
+            Event::Timeout,
+        ];
+        let entries = [
+            (mac(1), Some("device 1"), State::Approved { profile: 0 }),
+            (mac(2), Some("device 2"), State::Rejected),
+            (mac(3), Some("device 3"), State::AutoRejected),
+        ];
+        for (al_mac, from) in entries
+            .map(|(al_mac, _, state)| (al_mac, Some(state)))
+            .into_iter()
+            .chain([(mac(4), Some(State::Discovered)), (mac(5), None)])
+        {
+            for event in events {
+                let mut admissions = table(
+                    vec![
+                        device(1, DeviceState::Approved, Some(0)),
+                        device(2, DeviceState::Rejected, None),
+                        device(3, DeviceState::AutoRejected, None),
+                    ],
+                    2,
+                );
+                assert!(admissions.searched(mac(4), now));
+                let preview = admissions.preview(al_mac, event);
+                assert_eq!(admissions.state(al_mac), from);
+                assert!(admissions.entries().eq(entries));
+                assert!(!admissions.take_save_request());
+
+                admissions.mark_save_needed();
+                assert_eq!(admissions.preview(al_mac, event), preview);
+                assert!(admissions.take_save_request());
+                assert_eq!(admissions.next_deadline(), Some(now + TIMEOUT));
+                assert_eq!(
+                    admissions.apply(al_mac, event, now),
+                    preview,
+                    "{from:?} + {event:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn entries_with_replaces_a_durable_record_in_place() {
+        let admissions = table(
+            vec![
+                device(1, DeviceState::Rejected, None),
+                device(2, DeviceState::AutoRejected, None),
+                device(3, DeviceState::Rejected, None),
+            ],
+            2,
+        );
+        let label = String::from("new label");
+        for (name, expected) in [(Some(label.as_str()), "new label"), (None, "device 2")] {
+            let overlay = Overlay {
+                al_mac: mac(2),
+                state: State::Approved { profile: 0 },
+                name,
+            };
+            assert!(admissions.entries_with(Some(overlay)).eq([
+                (mac(1), Some("device 1"), State::Rejected),
+                (mac(2), Some(expected), State::Approved { profile: 0 }),
+                (mac(3), Some("device 3"), State::Rejected),
+            ]));
+        }
+        assert_eq!(admissions.state(mac(2)), Some(State::AutoRejected));
+        assert!(admissions.entries_with(None).eq(admissions.entries()));
+    }
+
+    #[test]
+    fn entries_with_appends_an_unknown_or_discovered_mac() {
+        let mut admissions = table(vec![device(1, DeviceState::Rejected, None)], 2);
+        assert!(admissions.searched(mac(2), Instant::now()));
+        assert!(
+            admissions
+                .entries_with(None)
+                .eq([(mac(1), Some("device 1"), State::Rejected)])
+        );
+
+        for al_mac in [mac(2), mac(3)] {
+            let overlay = Overlay {
+                al_mac,
+                state: State::Approved { profile: 0 },
+                name: Some("pending label"),
+            };
+            assert!(admissions.entries_with(Some(overlay)).eq([
+                (mac(1), Some("device 1"), State::Rejected),
+                (
+                    al_mac,
+                    Some("pending label"),
+                    State::Approved { profile: 0 }
+                ),
+            ]));
+        }
+        assert_eq!(admissions.state(mac(2)), Some(State::Discovered));
+        assert_eq!(admissions.state(mac(3)), None);
+    }
+
+    #[test]
+    fn set_name_updates_only_durable_records_without_requesting_a_save() {
+        let mut admissions = table(vec![device(1, DeviceState::Rejected, None)], 2);
+        assert!(admissions.searched(mac(2), Instant::now()));
+        assert!(admissions.set_name(mac(1), String::from("new label")));
+        assert!(!admissions.set_name(mac(2), String::from("discovered")));
+        assert!(!admissions.set_name(mac(3), String::from("unknown")));
+        assert!(
+            admissions
+                .entries()
+                .eq([(mac(1), Some("new label"), State::Rejected)])
+        );
+        assert_eq!(admissions.state(mac(2)), Some(State::Discovered));
+        assert_eq!(admissions.state(mac(3)), None);
+        assert!(!admissions.take_save_request());
+    }
+
+    #[test]
+    fn remove_auto_rejected_preserves_admin_decisions_and_save_request() {
+        let mut admissions = table(
+            vec![
+                device(1, DeviceState::Approved, Some(0)),
+                device(2, DeviceState::AutoRejected, None),
+                device(3, DeviceState::Rejected, None),
+            ],
+            2,
+        );
+        assert!(!admissions.remove_auto_rejected(mac(1)));
+        assert!(!admissions.remove_auto_rejected(mac(3)));
+        assert!(!admissions.remove_auto_rejected(mac(4)));
+        assert!(admissions.remove_auto_rejected(mac(2)));
+        assert!(!admissions.remove_auto_rejected(mac(2)));
+        assert_eq!(admissions.state(mac(2)), None);
+        assert!(admissions.entries().eq([
+            (mac(1), Some("device 1"), State::Approved { profile: 0 }),
+            (mac(3), Some("device 3"), State::Rejected),
+        ]));
+        assert!(!admissions.take_save_request());
+    }
+
+    #[test]
+    fn mark_save_needed_requests_one_save() {
+        let mut admissions = table(Vec::new(), 2);
+        admissions.mark_save_needed();
+        assert!(admissions.take_save_request());
+        assert!(!admissions.take_save_request());
+    }
+
+    #[test]
     fn searched_preserves_first_contact() {
         let first = Instant::now();
         let mut admissions = table(Vec::new(), 2);
@@ -508,6 +719,21 @@ mod tests {
         assert!(!admissions.searched(mac(1), first + Duration::from_secs(1)));
         assert_eq!(admissions.tick(first + TIMEOUT), [mac(1)]);
         assert_eq!(admissions.state(mac(1)), Some(State::AutoRejected));
+    }
+
+    #[test]
+    fn searched_ignores_zero_and_multicast_al_macs() {
+        let now = Instant::now();
+        let mut admissions = table(Vec::new(), 2);
+        let multicast = MacAddr::new([0x01, 0x00, 0x5e, 0x00, 0x00, 0x01]);
+
+        for al_mac in [MacAddr::ZERO, multicast] {
+            assert!(!admissions.searched(al_mac, now), "accepted {al_mac}");
+            assert_eq!(admissions.state(al_mac), None);
+        }
+        assert!(admissions.discovered().next().is_none());
+        assert_eq!(admissions.tick(now + TIMEOUT + Duration::from_secs(1)), []);
+        assert!(!admissions.take_save_request());
     }
 
     #[test]
@@ -755,10 +981,12 @@ mod tests {
             .collect();
         assert!(!admissions.take_save_request());
 
-        assert_eq!(
-            admissions.apply(mac(limit + 1), Event::Reject, now),
-            Err(AdmissionError::Full)
-        );
+        let al_mac = mac(limit + 1);
+        let preview = admissions.preview(al_mac, Event::Reject);
+        assert_eq!(preview, Err(AdmissionError::Full));
+        assert_eq!(admissions.state(al_mac), None);
+        assert!(!admissions.take_save_request());
+        assert_eq!(admissions.apply(al_mac, Event::Reject, now), preview);
         assert!(
             admissions.entries().eq(entries
                 .iter()

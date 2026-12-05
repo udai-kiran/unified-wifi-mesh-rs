@@ -22,9 +22,14 @@ use serde::de::{MapAccess, Visitor};
 use serde_json::value::RawValue;
 
 mod policy;
+mod save;
 
 pub use policy::{
     Admission, Band, DeviceEntry, DeviceProfile, DeviceState, Policy, PolicyError, PolicyProblem,
+};
+pub use save::{
+    DeviceRecord, LARGE_RESET_FILE_LEN, SpliceError, Spliced, WriteError, WriteOutcome,
+    splice_devices, write_reset_file,
 };
 
 /// Maximum reset-file size in octets, including any initial UTF-8 BOM (0014 D4).
@@ -201,6 +206,13 @@ impl ResetConfig {
     #[must_use]
     pub fn source(&self) -> &[u8] {
         &self.source
+    }
+
+    /// Moves the exact input bytes out, leaving an empty buffer; the controller keeps them as the
+    /// expected file content for its saves (0014 D16).
+    #[must_use]
+    pub fn take_source(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.source)
     }
 
     /// Return the range of the `em-rs:Config` JSON value in [`Self::source`].
@@ -705,6 +717,15 @@ fn decode_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn take_source_moves_the_exact_bytes_including_the_bom() {
+        let input = "\u{feff}{\"wfa-dataelements:Reset\":{\"NetworkSSIDList\":[{}]}}\n";
+        let mut config = load_config_str(input).unwrap();
+
+        assert_eq!(config.take_source(), input.as_bytes());
+        assert_eq!(config.source(), b"");
+    }
 
     #[test]
     fn exact_hauls_keep_row_order_and_require_a_single_canonical_name() {

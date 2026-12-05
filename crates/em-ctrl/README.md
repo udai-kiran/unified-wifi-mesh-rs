@@ -11,7 +11,7 @@ Base: `rdkcentral/unified-wifi-mesh` @ `ba4180b`.
 
 ## Status
 
-S1 library part (synchronous core, tested without sockets) and the tokio event loop with `main` and the command line implemented. The controller runs on the loop since D8 step 5 (note 0016). The Docker exit checks are in `docker/run-s1.sh` (0012 D8). The S2 core flow (note [0013](../../docs/0013-s2-onboarding.md) D2, D3, D7) is implemented and tested without sockets; its Docker checks are in `docker/run-s2.sh` (0013 D10). Stage 3 brief 3 adds the optional admission gate (0014 D14, D15). See [STATUS.md](../../STATUS.md).
+S1 library part (synchronous core, tested without sockets) and the tokio event loop with `main` and the command line implemented. The controller runs on the loop since D8 step 5 (note 0016). The Docker exit checks are in `docker/run-s1.sh` (0012 D8). The S2 core flow (note [0013](../../docs/0013-s2-onboarding.md) D2, D3, D7) is implemented and tested without sockets; its Docker checks are in `docker/run-s2.sh` (0013 D10). Stage 3 brief 3 adds the optional admission gate (0014 D14, D15) and brief 7 its admin socket and save (D16, erratum E7). See [STATUS.md](../../STATUS.md).
 
 ## S1 library part (note 0012 D3, D9, D10)
 
@@ -99,8 +99,8 @@ agent's AL MAC; no entry means no episode) serves both the 40 s cancel and the a
 both modes. `CtrlRules::transient` (the 40 s path of a radio in `topo_sync_pending`) and
 `CtrlRules::pre_process_cancel` (every cancel that reaches an active stage) set a cancelled
 radio `misconfigured` and emit `RoleEffect::Renew`; the core turns each one into
-`start_wake` for the radio's owner. `CtrlCore::apply_admission` (called by the admin requests
-from brief 7) applies a D15 transition and, when it asks for a wake and the device has radio
+`start_wake` for the radio's owner. `CtrlCore::apply_admission` (called by the admin requests,
+see "Admin socket and save") applies a D15 transition and, when it asks for a wake and the device has radio
 nodes, calls `start_wake` too.
 
 `start_wake` takes every radio of the device as waiting, with the CMDU MID and nonce of its last
@@ -235,8 +235,38 @@ band bullet at the end of the per-device section, which applies in both modes.
 - The radio's band follows every M1 answered through the radio flow (not a stateless Tear Down), as upstream (E4 item 7). RF Bands 60 GHz is kept as 60 GHz
   where upstream maps it to 6 GHz (`intentional-difference:rf-band-60-ghz-kept`, as node creation already did;
   `ba4180b:src/em/config/em_configuration.cpp:390-402`, `ba4180b:inc/em_base.h:153-157`).
-- Not yet: the save of AutoRejected entries (brief 7) and the admin requests (brief 7), which will call
-  `apply_admission` (the wake itself is done, brief 6; see "Renew retry, admin wake and per-agent age").
+- Discovered devices whose 24-hour timer expires become AutoRejected and are saved (internal save,
+  below).
+
+### Admin socket and save (0014 D16, erratum E7)
+
+With the section, `run` binds the admin socket before the transport starts (`--admin-socket`, default
+`/run/em-admin/admin.sock`): a stale socket is removed, a path that is not a socket is never deleted,
+and the socket gets mode 0660. A socket counts as stale only when a connect to it is refused; a live one,
+or one that cannot be probed, is kept and startup fails. Any failure there is fatal (`ActorError::AdminSocket`, exit 1; E7 M12).
+Without the section no socket is created. `main` saves to the canonical reset-file path, so a symlinked
+`Reset.json` is written through the link. A zero or multicast AL MAC is refused by every request and
+ignored in a Search (E7 item 15). The client is `em-cli`; the wire format is `em_cmd::admin`.
+
+- `src/admin_io.rs` (the I/O task) owns the only sender of the loop's application channel
+  (`AdminInput`), because senders are never cloned (0004). It accepts at most 4 connections, checks the
+  peer's UID (root or `admission.admin_uid`, else `forbidden`), reads one request within 2 s and 513
+  octets, forwards it with a oneshot reply, and runs each file write in `spawn_blocking`, sending the
+  result back as `AdminInput::Saved`. At stop it returns and drops the sender, the loop's stop signal.
+- `src/admin.rs` (in `CtrlCore`, pure) handles the requests. `list`, `show` and `profiles` always
+  answer. Approve is applied only after its save is durable on disk: the core previews the transition,
+  splices the would-be table (`em_db::splice_devices`), and replies once the write has renamed the
+  file; a failed save replies `save-failed` and changes nothing. Reject, revoke and forget apply at
+  once (a revoke's wake goes out in the same pass), then save; a failed save keeps them in force,
+  replies `save-failed-in-force` and retries every 10 s, as does a failed internal save. One save at a
+  time: another mutating request replies `busy`. After `changed-on-disk` approves are refused until
+  restart (M11). AutoRejected entries dropped by the byte budget leave the table only after the rename.
+- `src/actor.rs` dispatches the core's save job to the I/O task, feeds `Saved` back through
+  `save_finished`, and calls `poll_save` at the end of each pass; the retry time joins the core's
+  deadlines only while no save is in flight (`AdminStore::retry_deadline`).
+- Limits (E7 item 14): the socket file stays after exit; a panicked write leaves mutating requests
+  `busy` until restart; a reply write has no time limit; the `/run/em-admin` directory and its group
+  are set up outside the controller (Stage 3 brief 8).
 
 ## Running (note 0012 D7, D9)
 
@@ -251,6 +281,8 @@ cargo run -p em-ctrl --release -- \
 - `--reset-file`: the `Reset.json` whose `NetworkSSIDList` supplies the M2 rows; default
   `/nvram/Reset.json`. A missing or invalid file is logged and the process exits 1
   (`intentional-difference:reset-file-required`; upstream continues with no SSIDs).
+- `--admin-socket`: the admin socket path, used only with the `em-rs:Config` section; default
+  `/run/em-admin/admin.sock`. Its directory must exist; a failure to set it up exits 1.
 - `--test-drop-first-m2`: test only. The first M2 is built and its outputs apply as after a
   real write, but it is not handed to the transport (logged `M2 dropped by test switch`).
   The Docker lost-M2 check uses it.
@@ -295,7 +327,7 @@ al_mac), `new session, same AL MAC`, `link lost, waiting to register`, `transpor
 
 ### Tests
 
-The package has 74 library tests, 7 in `tests/actor.rs` and 2 in `tests/binary.rs`.
+The package has 203 library tests, 9 in `tests/actor.rs`, 4 in `tests/admin.rs` and 5 in `tests/binary.rs`.
 
 `tests/actor.rs` runs the controller against a fake AL-SAP service over UNIX sockets in a
 temporary directory (a trimmed copy of `em-transport`'s test support), in paused time: a
@@ -303,7 +335,16 @@ Search answered with a Response on the live session, the same AL MAC on a new se
 log shows the lost link first), a different AL MAC (fatal), a rejected registration (error
 result, also on a reconnect), the stop path (under 1 s), and an M1 answered with an M2 followed
 by a Topology Query on the role's own deadline. `tests/binary.rs` runs the binary with a
-missing and an invalid reset file (exit 1).
+missing and an invalid reset file (exit 1), a sectioned file (admission on, admin socket listening on a
+private path), an admin socket whose directory is missing (exit 1, bounded by a 10 s wait), and an approve
+through a symlinked reset file that updates the link's target and keeps the link. `tests/admin.rs` runs the controller with a
+real admin socket: an approve over the socket that is on disk before the reply arrives, the bind failure,
+no socket without the section, and a regular file at the socket path left untouched. The admin core tests
+(`src/admin_tests.rs`) cover the read requests, the approve-after-save rule, a failed write and a rename whose
+directory flush fails, `busy`, the changed-on-disk latch, the byte-budget drop, the 10 s retry and the deadline while a
+save is in flight; `src/admin_io.rs` tests the peer UID check, a malformed request, the 2 s read limit, the connection
+cap, successive saves, the sender dropped at stop, and the stale-socket probe (a live socket is kept, also
+when the probe is refused permission; a stale one is replaced).
 
 The unit tests in `src/actor.rs` check the link-change function on its own (including a loss
 the loop never saw), a role frame reaching the transport, the reconnect order, a protocol

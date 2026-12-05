@@ -34,7 +34,8 @@ pub async fn bounded<T>(what: &str, future: impl Future<Output = T>) -> T {
 pub struct TempDir(PathBuf);
 
 impl TempDir {
-    fn new() -> Self {
+    /// Creates a temporary directory for one test.
+    pub fn new() -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let name = format!(
             "em-role-test-{}-{}",
@@ -44,6 +45,12 @@ impl TempDir {
         let path = std::env::temp_dir().join(name);
         std::fs::create_dir_all(&path).unwrap();
         Self(path)
+    }
+
+    /// Returns a path inside the directory.
+    #[allow(dead_code, reason = "only used by the admin integration tests")]
+    pub fn join(&self, name: &str) -> PathBuf {
+        self.0.join(name)
     }
 }
 

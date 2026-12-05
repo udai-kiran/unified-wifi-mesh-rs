@@ -2,15 +2,18 @@
 
 //! The `em-ctrl` binary loads its reset file and reports whether admission is enabled
 //! (0013 D2, 0014 D14).
+//! With admission enabled, it serves admin requests and saves approvals (0014 D16, erratum E7).
 
-use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::Shutdown;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, symlink};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const GATED_RESET: &str = r#"{
   "em-rs:Config": {
@@ -69,9 +72,140 @@ fn an_invalid_reset_file_is_fatal() {
     assert!(stdout.contains("the reset file is required"), "{stdout}");
 }
 
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new(name: &str) -> Self {
+        let path = temp_path(name);
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ControllerChild(Child);
+
+impl Drop for ControllerChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn with_admin_controller(reset: &Path, socket: &Path, check: impl FnOnce()) -> String {
+    thread::scope(|scope| {
+        let mut child = ControllerChild(
+            with_reset_file(reset)
+                .env("RUST_LOG", "info")
+                .arg("--admin-socket")
+                .arg(socket)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let pipe = child.0.stdout.take().unwrap();
+        let (found, observed) = mpsc::channel();
+        let reader = scope.spawn(move || {
+            let mut stdout = String::new();
+            for line in BufReader::new(pipe).lines() {
+                let line = line.unwrap();
+                if line.contains("admin interface listening") {
+                    let _ = found.send(());
+                }
+                stdout.push_str(&line);
+                stdout.push('\n');
+            }
+            stdout
+        });
+
+        let listening = observed.recv_timeout(Duration::from_secs(10)).is_ok();
+        if listening {
+            check();
+        }
+        drop(child);
+        let stdout = reader.join().unwrap();
+        assert!(listening, "admin interface did not start; stdout: {stdout}");
+        stdout
+    })
+}
+
 #[test]
 fn a_sectioned_reset_file_enables_admission_on_startup() {
-    let path = temp_path("gated.json");
+    let dir = TestDir::new("gated");
+    let path = dir.0.join("gated.json");
+    let socket = dir.0.join("admin.sock");
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .unwrap()
+        .write_all(GATED_RESET.as_bytes())
+        .unwrap();
+
+    let stdout = with_admin_controller(&path, &socket, || assert!(socket.exists()));
+    assert!(stdout.contains("admission_gate=true"), "{stdout}");
+}
+
+#[test]
+fn a_symlinked_reset_file_is_saved_through_the_link() {
+    let dir = TestDir::new("symlink");
+    let target = dir.0.join("target.json");
+    let link = dir.0.join("reset.json");
+    let socket = dir.0.join("admin.sock");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&target)
+        .unwrap();
+    let uid = file.metadata().unwrap().uid();
+    let reset = GATED_RESET.replacen(
+        "\"version\": 1,",
+        &format!("\"version\": 1, \"admission\": {{\"admin_uid\": {uid}}},"),
+        1,
+    );
+    file.write_all(reset.as_bytes()).unwrap();
+    drop(file);
+    symlink("target.json", &link).unwrap();
+
+    with_admin_controller(&link, &socket, || {
+        let mut client = UnixStream::connect(&socket).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        client
+            .write_all(b"em-admin/1 approve 02:00:00:00:00:01 home\n")
+            .unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("em-admin/1 ok changed"), "{reply}");
+        assert!(
+            fs::symlink_metadata(&link).unwrap().is_symlink(),
+            "the reset file symlink was replaced"
+        );
+        assert!(
+            fs::read_to_string(&target)
+                .unwrap()
+                .contains("02:00:00:00:00:01"),
+            "the reset file target was not updated"
+        );
+    });
+}
+
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a test deadline for a child process"
+)]
+fn an_admin_socket_bind_failure_is_fatal() {
+    let path = temp_path("gated-bad-admin-socket.json");
     OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -83,31 +217,36 @@ fn a_sectioned_reset_file_enables_admission_on_startup() {
 
     let mut child = with_reset_file(&path)
         .env("RUST_LOG", "info")
+        .arg("--admin-socket")
+        .arg(temp_path("missing-admin-dir").join("admin.sock"))
         .stdout(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let pipe = child.stdout.take().unwrap();
-    let (found, observed) = mpsc::channel();
-    let reader = thread::spawn(move || {
-        let mut stdout = String::new();
-        for line in BufReader::new(pipe).lines() {
-            let line = line.unwrap();
-            if line.contains("admission_gate=true") {
-                let _ = found.send(());
-            }
-            stdout.push_str(&line);
-            stdout.push('\n');
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
         }
-        stdout
-    });
-
-    // Missing sockets are retried indefinitely. Stop after the startup log or the timeout.
-    let logged = observed.recv_timeout(Duration::from_secs(5)).is_ok();
-    if child.try_wait().unwrap().is_none() {
-        child.kill().unwrap();
-    }
-    child.wait().unwrap();
-    let stdout = reader.join().unwrap();
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            let mut stdout = String::new();
+            BufReader::new(child.stdout.take().unwrap())
+                .read_to_string(&mut stdout)
+                .unwrap();
+            std::fs::remove_file(&path).unwrap();
+            panic!(
+                "em-ctrl did not exit within 10 s after an admin socket bind failure; stdout: {stdout}"
+            );
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    let mut stdout = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_to_string(&mut stdout)
+        .unwrap();
     std::fs::remove_file(&path).unwrap();
-    assert!(logged, "{stdout}");
+    assert_eq!(status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("admin socket"), "{stdout}");
 }

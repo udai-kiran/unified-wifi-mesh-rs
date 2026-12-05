@@ -79,7 +79,8 @@ The exact upstream fixture is in `tests/data/Reset.json`; its source and pin are
 file order in `networks` and the optional decoded `policy`. `source()` returns the original bytes,
 including any BOM. `section_span()` gives the byte range of the policy value in those bytes for
 the splice save in 0014 D16. The legacy loaders return only the rows and still reject invalid
-policy sections. `em-ctrl` does not apply the policy yet. That is part of the later Stage 3 briefs.
+policy sections. `em-ctrl` applies the policy (Stage 3 briefs 3 to 7); `take_source()` moves the
+original bytes out so the controller can keep them for its saves without a copy.
 
 Both loaders enforce a 64 KiB bound before parsing. When the section sets
 `admission.shared_with_upstream` to true or leaves it at its default of true, the bound is 4031
@@ -129,6 +130,27 @@ is an ambiguity error. All D4 validation failures are fatal.
 | I7 | Both size limits count the whole file, including the BOM. |
 | I8 | `admin_group`, when given, must match `[a-z_][a-z0-9_-]{0,31}`. This is a project restriction (a conservative portable form); system group names outside it, such as `Mesh.Admin`, are rejected. |
 | I9 | A non-empty passphrase on a referenced row is format-checked for every authentication, `Open` and `Enhanced Open` included, because the M2 builder refuses a key over 64 octets (`wsc.rs:613`). An empty one is an error only when the effective authentication needs a passphrase. |
+
+### Splice save (`src/save.rs`; 0014 D15, D16, erratum E7 items 3, 4 and 8)
+
+`splice_devices(source, records)` rewrites only the value of the `devices` member inside
+`em-rs:Config`, or appends that member as the section's last one; every other byte, the BOM
+included, is kept. Records are written in the given order with lowercase MACs. While the result
+exceeds the budget (4031 octets with `shared_with_upstream`, else 64 KiB), the oldest
+AutoRejected entry in file order is dropped and reported in `Spliced::dropped`, after a compact
+form (no line breaks or indentation in `devices`) has also failed to fit; with none left it
+fails with `SpliceError::TooLarge`. The result is checked again with the full string loader, and
+`Spliced::large` flags a file over 3072 octets (D16 Saving, step 3).
+
+`write_reset_file(path, bytes, expected)` refuses with `WriteError::ChangedOnDisk` when the file
+on disk is not `expected` (the bytes last loaded or saved). Otherwise it writes
+`.<name>.em-rs-save` next to it (created exclusively, mode 0600), syncs it, renames it over the
+file and syncs the directory. A failure before the rename leaves the file untouched; a failed
+directory sync after the rename is `WriteOutcome::NotFlushed`, since the change is visible but may
+not survive a power loss. A path that is no longer a regular file (a FIFO, a directory) is refused as
+`WriteError::Read` before it is opened. The checks are best effort: an edit between the check and the rename can
+still be overwritten (D16 External edits). The file operations go through a private trait so the
+tests inject failures at each step.
 
 ### Open points
 

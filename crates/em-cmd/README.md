@@ -36,7 +36,20 @@ Base: `rdkcentral/unified-wifi-mesh` @ `ba4180b`.
 - `EmConfig` stops after `TopoSync`; the rest of upstream's plan is deferred
   by 0013 D3.
 
+## Admin protocol (`src/admin.rs`; 0014 D16, erratum E7 items 1 and 2)
+
+The wire format shared by `em-ctrl`'s admin socket and `em-cli`, with no I/O: `AdminRequest` and
+`AdminReply` with `encode_request`/`decode_request` and `encode_reply`/`decode_reply`. A request is
+one ASCII line `em-admin/1 <verb> [args]\n` of at most `MAX_REQUEST_LEN` (512) octets; a reply is a
+status line (`em-admin/1 ok <kind>` or `em-admin/1 err <code>`), body lines, then EOF, at most
+`MAX_REPLY_LEN` (64 KiB). The twelve `ErrorCode`s travel in kebab case. Device names are
+percent-encoded by `encode_name`; `decode_name` enforces E2 I5 (at most 64 octets, no control
+characters), and `is_valid_profile` checks a profile name (1 to 32 octets of ASCII letters, digits, `_`, `.`, `-`). Decoders reject anything
+outside the grammar (extra spaces, `\r`, unknown verbs, kinds or codes) rather than guess.
+The protocol has no upstream counterpart.
+
 ## Status
 
 S1 and S2 command and view types are implemented. The S2 role flows that use
-them are in `em-agent` and `em-ctrl` (0013 D3 and D4).
+them are in `em-agent` and `em-ctrl` (0013 D3 and D4). The admin protocol is
+implemented (Stage 3 brief 7) and used by `em-ctrl` and `em-cli`.

@@ -261,6 +261,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "em-cli"
+version = "0.1.0"
+dependencies = [
+ "em-cmd",
+ "em-types",
+]
+
+[[package]]
 name = "em-cmd"
 version = "0.1.0"
 dependencies = [

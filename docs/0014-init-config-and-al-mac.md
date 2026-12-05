@@ -875,7 +875,93 @@ the admin path, needs the section. D17 leaves L1 to L4 open; the implementation 
    M1 in `wsc_m2_sent` with the recorded nonce as a retransmission, so an upstream agent's renewed M1 received while its radio is in
    `wsc_m2_sent` is dropped (a later M1, once the radio has left that state, or the 40 s cancel gives it another chance); left for the Stage 4 interop work (STATUS follow-up).
 
+### E7 (2026-12-05): D16 as implemented in `em-cmd`, `em-db`, `em-ctrl` and `em-cli` (Stage 3 brief 7)
+
+All items need the section. D16 leaves M1 to M12 open; the implementation takes the following (M1 to M11 accepted by the user,
+2026-12-05; M12 decided by the user, 2026-12-05).
+
+1. **M1, wire format** (`em-cmd::admin`). A request is one line `em-admin/1 <verb> [args]\n`: ASCII, single spaces, no
+   `\r`, at most 512 octets with the newline. Verbs: `list [<state>]`, `show <mac>`, `approve <mac> <profile> [<name>]`,
+   `reject <mac>`, `revoke <mac>`, `forget <mac>`, `profiles`. The reply's first line is `em-admin/1 ok <kind>` or
+   `em-admin/1 err <code>`, then body lines (`device <mac> <state> <profile|-> <name|->`, `profile <name>`), then EOF; at
+   most 64 KiB, and a larger reply becomes `err internal`. One request per connection.
+2. **M2, device names.** A name travels percent-encoded (`%XX` for bytes outside 0x21 to 0x7E and for `%`; a lone `-` is
+   `%2D` so it is not read as "none"). Decoded, it follows E2 I5 (at most 64 octets, no control characters). `em-cli`
+   prints names with `escape_debug`.
+3. **M3, what a save rewrites** (`em-db::splice_devices`). Only the value of `devices` inside `em-rs:Config` is replaced
+   (stricter than D16, which allows replacing the whole section value); without that member it is appended as the
+   section's last member. Every other byte, the BOM included, is kept. Entries are written in table order with lowercase
+   MACs.
+4. **M4, byte budget (D15).** While the spliced file is over the limit (4031 octets with `shared_with_upstream`, else
+   64 KiB) the oldest AutoRejected entry, in file order, is dropped. The dropped MACs leave the controller's table only
+   after the rename succeeds. With no AutoRejected entry left the request fails with `too-large`.
+5. **M5, names on approve.** A name is stored only by an approve that changes the state or the profile. An unchanged
+   approve replies `already-approved` and ignores `--name`; an approve without `--name` keeps the stored name.
+6. **M6, section absent.** No socket is created. `em-cli` cannot tell "no section" from "not running", so on a missing or
+   refused socket it names both causes.
+7. **M7, one save at a time.** A mutating request while a save is in flight replies `busy` (D16 allows "wait or busy").
+   `list`, `show` and `profiles` always answer. An approve waiting for its save is not shown by `list` until it is saved.
+8. **M8, where the work runs.** The splice and the full-loader check run in the role actor (pure, at most 64 KiB); only the
+   file write (`em-db::write_reset_file`) runs in `spawn_blocking`. The new and the expected bytes move into the write and
+   back with its result, so nothing is copied.
+9. **M9, reject, revoke and forget take effect at once.** They are applied in memory first (a revoke's wake goes out in
+   the same pass), then saved. Forget only loosens a device to unknown, which the gate still treats as pending (E3). If
+   the save cannot be prepared or written, the change stays in force, the reply is `save-failed-in-force`, and the save
+   is retried.
+10. **M10, retries.** A failed decision or internal save (Discovered to AutoRejected) is retried after 10 s, not in a
+    loop. While a save is in flight the retry time is not a deadline (`AdminStore::retry_deadline`), so the loop does
+    not spin during a slow write. A failed approve is not retried: it replies `save-failed` and stays unapplied.
+11. **M11, changed on disk.** After `changed-on-disk` the controller latches until restart: approves reply
+    `changed-on-disk`; reject, revoke and forget still apply in memory and reply `save-failed-in-force`; internal saves are
+    dropped with a warning.
+12. **M12, socket setup is fatal.** With the section present, failing to remove a stale socket, to bind, or to set mode
+    0660 stops `em-ctrl` with exit code 1 (`ActorError::AdminSocket`), because a gate with no way to admit a device is a
+    misconfiguration. A path that exists and is not a socket is never deleted. The default path is
+    `/run/em-admin/admin.sock` (`em-ctrl --admin-socket`, `em-cli --socket`).
+13. **Mechanism.** The workspace bans cloning a channel sender (0004), so one admin task (`em-ctrl/src/admin_io.rs`) owns
+    the only sender of the loop's application channel. It accepts connections (at most 4, each read limited to 2 s and
+    513 octets), checks the peer's UID (root or `admission.admin_uid`; otherwise `err forbidden` before reading), parses
+    the line, forwards a typed request with a oneshot reply, runs the blocking write, and reports its result through the
+    same sender. At stop it returns and drops the sender, which is the loop's stop signal as before.
+14. **Limits.** (a) The socket file is not removed at exit; the next start removes it as stale. (b) If the blocking write
+    task panics, the core's save stays in flight and mutating requests reply `busy` until restart (`write_reset_file`
+    has no panicking path). (c) A reply write has no time limit; a client that never reads can hold one of the 4
+    connections, and only an authorized client can get a reply large enough to fill the socket buffer. (d) The group of
+    `/run/em-admin` (`admission.admin_group`, mode 2750) is set up by the init script or the Docker entrypoint, which
+    brief 8 adds. (e) The actor drops admin input once its role is inactive; that filter is not reachable (the stop
+    branch returns first and a fatal AL MAC change ends the loop before any input is served), so its mutation drill
+    survives.
+15. **Review fixes (Codex review of brief 7, round 1).** (a) An all-zero or multicast AL MAC is refused everywhere a
+    device can enter the table: `decode_request` and `em-cli` reply or exit with a bad request, the admin core
+    replies `bad-request`, and a Search carrying one is ignored by the gate (logged). The loader rejects such keys,
+    so one stored entry would have made every later save fail. (b) An approve carries the device's effective name
+    (the request's, else the stored one) through the save, so a capacity eviction during the write cannot drop the
+    label. (c) In a `device` reply a profile named `-` travels as `%2D`; an empty stored label (valid in the file) is
+    reported as no label and kept in the file. (d) When the pretty-printed `devices` value does not fit the budget,
+    the splice tries a compact form before dropping AutoRejected entries. (e) `Spliced` has a redacted `Debug`.
+    (f) The save refuses a reset path that is no longer a regular file (`WriteError::Read`) instead of blocking on
+    a FIFO. (g) `em-ctrl` saves to the canonical reset-file path, so a symlinked `Reset.json` is written through
+    the link. (h) A socket that still accepts connections is not removed as stale: setup fails with
+    `AddrInUse` (fatal, M12); only a refused connection marks a socket stale, and any other probe error (for
+    example permission denied) is fatal and keeps the path (round 2). (i) After an accept error the task pauses
+    accepting for 100 ms. (j) A revoke that replies `save-failed-in-force` still makes `em-cli` print the rotate
+    warning, since every revoke that takes effect needs it (round 2; no protocol change).
+16. **More limits.** (f) A revoke cannot recall an M2 already handed to the transport: if the AL-SAP socket is
+    backed up, an M2 built while the device was approved can still leave after the revoke. The revoke reply's
+    rotate warning covers it, as for an M2 already delivered. (g) Two controllers started at the same instant
+    can both see the socket as stale (the probe and the bind are not atomic). (h) The regular-file check before
+    the save's read is best effort: a swap between the check and the open is not covered. (i) The temporary file
+    name is fixed (`.<name>.em-rs-save`); saves to one path must come from one controller. (j) The save target
+    is resolved once at startup: if a symlinked `Reset.json` is pointed at another file while `em-ctrl` runs,
+    saves keep going to the old target, and the next start reads the new one without them (an external edit,
+    as D16 treats them: best effort). (k) The stale-socket probe is a blocking connect with no time
+    limit. If a live listener has stopped accepting and its backlog is full, a second `em-ctrl` waits in the probe
+    indefinitely, and because the probe runs before the stop future is polled it does not react to SIGTERM until
+    the connect returns. Needs a hung controller on the same path; a bounded probe is an open follow-up.
+
 ## Revision history
+
+- Erratum E7 (2026-12-05): D16 as implemented (Stage 3 brief 7); M1 to M11 accepted by the user, M12 decided by the user.
 
 - Erratum E6 (2026-12-04): D17's per-device retry and wake as implemented in `em-ctrl` (Stage 3 brief 6); L1 to L4, accepted by the user.
 - Erratum E5 (2026-12-04): D17's agent change as implemented in `em-agent` (Stage 3 brief 5); K1 to K4, items 5 and 6 from
