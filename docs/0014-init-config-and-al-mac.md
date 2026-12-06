@@ -1068,8 +1068,65 @@ Items 1 to 12:
       retries; a stalled Docker daemon can delay that retry.
     - Codex review round 3 raised these limits and the wording of items 1, 3 and 10; they were documented, not fixed.
 
+### E9 (2026-12-06): E8 item 11 corrected, a Renew queued behind `onewifi_cb` (Stage 3 brief 9)
+
+E8 item 11 called the Query answered after `renew accepted` a gap in E5 item 5. It is not a defect: idle-candidate activation and
+answering in `onewifi_bssconfig_ind` match upstream, and the outcome is correct.
+
+1. **What happened.** Agent A's `onewifi_cb` from the Tear Down apply was still active on both radios, which waited in
+   `onewifi_bssconfig_ind` for a Topology Query. The orchestrator activates a stage only when every candidate is idle
+   (`crates/em-orch/src/lib.rs`, `activate`; `ba4180b:src/orch/em_orch.cpp:347-363`), so the `cfg_renew` the Renew submitted
+   stayed pending.
+2. **Why the answer is right.** The Query gate answers in `onewifi_bssconfig_ind`, as upstream's does
+   (`ba4180b:src/em/config/em_configuration.cpp:6567-6592`); unlike upstream, the port ignores a Query in
+   `autoconfig_renew_pending` (E5 item 5). The response reports the configuration applied at that moment.
+   It finishes `onewifi_cb`. In the port, the Query's own event pass marks the `onewifi_cb` candidates finished, the next
+   orchestrator pass ends the stage, and the one after activates `cfg_renew`: about 0.5 s in a quiet loop (250 ms passes),
+   sooner if other events run passes. Upstream reaches the same order over its manager ticks (`em_orch.cpp:316-345` marks the
+   candidates finished, `:516-572` ends the stage and activates the next). WSC then runs on every radio. E5 item 5 (`query-waits-for-renew`) covers a Query while the
+   renew is active (`autoconfig_renew_pending`) and holds. Ignoring this Query instead would leave `onewifi_cb` to its 11 s timeout
+   and a discovery restart.
+3. **Parity scope.** Idle-candidate activation and answering in `onewifi_bssconfig_ind` match upstream. The scenario also
+   involves recorded differences: the port's device-wide `onewifi_cb`, `renew-all-radios` (E5; upstream renews one radio of the
+   Renew's band, `ba4180b:src/agent/em_agent.cpp:2435-2447`), and a fresh enrollee nonce per M1 (upstream reuses it,
+   `ba4180b:src/em/em.cpp:3221-3232`; E6 item 6).
+4. **Test.** `crates/em-agent/src/tests.rs`, `a_renew_queued_behind_onewifi_cb_runs_after_the_query_is_answered`, pins each step:
+   - the Query answered with the applied SSIDs;
+   - `onewifi_cb` ending, then `cfg_renew` activating;
+   - fresh M1s (new MIDs and enrollee nonces);
+   - the second WSC exchange completing.
+
+   It carries no intentional-difference tag. The Phase A script already waits for the new configuration (E8).
+5. E8 item 11 and its STATUS follow-up are closed by this erratum.
+6. **Found by the review, kept open: a revoke during a busy renew can leave a credential BSS.** This dates from E6 and E7.
+   - The agent refuses every Renew while its `cfg_renew` runs (`crates/em-agent/src/s2.rs`, `handle_renew`). The wake sends five
+     Renews and then stops (`crates/em-ctrl/src/wake.rs`, `wake_tick`).
+   - Revoke does not clear the per-radio record of the last M2 sent (`sent_m2`), and the D6 Topology check compares each radio
+     with its own last M2 (`crates/em-ctrl/src/s2.rs`, `topology_radio_mismatch`).
+   - Scenario: an approval renew applies credentials on one radio, and the device is revoked while that renew still runs. If
+     every revoke Renew lands in the busy window, the radio that applied credentials keeps them. Its sibling's late M1 gets a
+     Tear Down, and the Topology check accepts the mixed state.
+   - The wake counts a radio as answered at the M2 hand-off, not when the agent applies it, and a delayed M1 first seen after
+     the revoke can pass the freshness check (MID and nonce) even though it was sent before.
+   - A fix needs a decision and has three parts:
+     - **Detect:** clear or mark the device's `sent_m2` records on reject and revoke, so a reported credential BSS mismatches.
+     - **Retry:** a mismatch on a device that is not approved starts a new Tear Down wake.
+     - **Confirm:** removal counts only when a Topology Response shows no BSS on that radio.
+   - Constraints for that design (Codex review of brief 9):
+     - Invalidating the SSID expectation must keep the MID and nonce of the last answered M1, which `start_wake` uses as
+       its freshness baseline.
+     - Retry and confirm need a Topology Query tied to the revoke. The Query path today requires every radio in
+       `topo_sync_pending`, and D6 accepts omitted radios. Confirmation needs an explicit zero-BSS entry for each radio.
+
+     Recorded in STATUS.
+
+
+
 ## Revision history
 
+- Erratum E9 (2026-12-06): E8 item 11 corrected; a Renew queued behind `onewifi_cb` follows upstream's idle-candidate activation and its answer in
+  `onewifi_bssconfig_ind` (Stage 3 brief 9);
+  a revoke during a busy renew recorded as open (item 6).
 - Erratum E8 (2026-12-05): D11 Phase A Docker checks as implemented (Stage 3 brief 8); items 6 and 7 decided by the user;
   the admin reply reset found by the run is fixed; Codex review rounds 1 and 2 fixes folded in.
 - Erratum E7 (2026-12-05): D16 as implemented (Stage 3 brief 7); M1 to M11 accepted by the user, M12 decided by the user.

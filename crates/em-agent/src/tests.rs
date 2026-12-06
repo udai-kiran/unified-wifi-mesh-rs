@@ -967,6 +967,127 @@ fn a_topology_query_during_a_renew_is_not_answered() {
     assert_eq!(harness.radio_states(), [AgentState::WscM2Pending; 2]);
 }
 
+/// A Renew queued while `onewifi_cb` owns both radios stays pending until a Topology
+/// Query is answered, then sends a fresh M1 for each radio. The query gate is upstream
+/// `ba4180b:src/em/config/em_configuration.cpp:6567-6592`; idle-candidate activation is
+/// `ba4180b:src/orch/em_orch.cpp:347-363`. This is 0014 erratum E9, seen in the Phase A
+/// Docker run; the two cited rules are upstream's; the scenario also uses port differences
+/// (device-wide `onewifi_cb`, `renew-all-radios`, a fresh enrollee nonce per M1), so the test
+/// carries no tag of its own. In the port the
+/// Query's own event pass marks the `onewifi_cb` candidates finished; the next orchestrator
+/// pass ends the stage and the one after activates `cfg_renew`.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn a_renew_queued_behind_onewifi_cb_runs_after_the_query_is_answered() {
+    let mut harness = registered(two_radios());
+    harness.run_for(SECOND);
+    harness.respond(FreqBand::BAND_2_4_GHZ);
+    harness.respond(FreqBand::BAND_5_GHZ);
+    let first = harness.m1_frames().len() - 2;
+    harness.answer_m1(first);
+    harness.answer_m1(first + 1);
+    harness.settle();
+    assert_eq!(harness.radio_states(), [AgentState::OneWifiBssconfigInd; 2]);
+    assert!(
+        harness
+            .core
+            .orch
+            .is_type_in_progress(CommandType::OneWifiCb)
+    );
+
+    let m1_count = harness.m1_frames().len();
+    harness.deliver(&renew_for(FreqBand::BAND_5_GHZ, CONTROLLER));
+    assert!(harness.core.orch.is_type_in_progress(CommandType::CfgRenew));
+    assert!(
+        harness
+            .core
+            .orch
+            .is_type_in_progress(CommandType::OneWifiCb)
+    );
+    assert_eq!(harness.radio_states(), [AgentState::OneWifiBssconfigInd; 2]);
+    assert_eq!(harness.m1_frames().len(), m1_count);
+
+    let response = harness
+        .query()
+        .expect("answered while cfg_renew is pending");
+    let parsed = topology::parse_response(&response, &[FRONTHAUL_SSID, BACKHAUL_SSID], 3).unwrap();
+    assert_eq!(parsed.device.al_mac, AGENT);
+    assert_eq!(parsed.operational_bss.radios.len(), 2);
+    let ruids: Vec<MacAddr> = parsed
+        .operational_bss
+        .radios
+        .iter()
+        .map(|radio| radio.ruid)
+        .collect();
+    assert_eq!(ruids, [RADIO_24, RADIO_5]);
+    for radio in &parsed.operational_bss.radios {
+        let ssids: Vec<&[u8]> = radio.bsses.iter().map(|bss| bss.ssid).collect();
+        assert_eq!(ssids, [&b"fronthaul-net\0"[..], &b"backhaul-net\0"[..]]);
+    }
+    assert_eq!(harness.radio_states(), [AgentState::TopoSynchronized; 2]);
+
+    harness.run_for(Duration::from_millis(250));
+    assert!(
+        !harness
+            .core
+            .orch
+            .is_type_in_progress(CommandType::OneWifiCb)
+    );
+    assert!(harness.core.orch.is_type_in_progress(CommandType::CfgRenew));
+    assert_eq!(harness.radio_states(), [AgentState::TopoSynchronized; 2]);
+    assert_eq!(harness.m1_frames().len(), m1_count);
+
+    harness.run_for(Duration::from_millis(250));
+    assert_eq!(
+        harness.radio_states(),
+        [AgentState::AutoconfigRenewPending; 2]
+    );
+
+    harness.run_for(SECOND);
+    let m1s = harness.m1_frames();
+    assert_eq!(m1s.len(), m1_count + 2);
+    let earlier_mids: Vec<u16> = m1s[..m1_count]
+        .iter()
+        .map(|(_, frame)| mid_of(&frame.cmdu))
+        .collect();
+    let earlier_24_nonce = wsc::parse_m1(&m1s[first].1.cmdu).unwrap().enrollee_nonce();
+    let earlier_5_nonce = wsc::parse_m1(&m1s[first + 1].1.cmdu)
+        .unwrap()
+        .enrollee_nonce();
+    let renewed_24_mid = mid_of(&m1s[m1_count].1.cmdu);
+    let renewed_5_mid = mid_of(&m1s[m1_count + 1].1.cmdu);
+    assert!(!earlier_mids.contains(&renewed_24_mid));
+    assert!(!earlier_mids.contains(&renewed_5_mid));
+    assert_ne!(renewed_24_mid, renewed_5_mid);
+    assert_eq!(
+        wsc::parse_m1(&m1s[m1_count].1.cmdu).unwrap().radio(),
+        RADIO_24
+    );
+    assert_eq!(
+        wsc::parse_m1(&m1s[m1_count + 1].1.cmdu).unwrap().radio(),
+        RADIO_5
+    );
+    assert_ne!(
+        wsc::parse_m1(&m1s[m1_count].1.cmdu)
+            .unwrap()
+            .enrollee_nonce(),
+        earlier_24_nonce
+    );
+    assert_ne!(
+        wsc::parse_m1(&m1s[m1_count + 1].1.cmdu)
+            .unwrap()
+            .enrollee_nonce(),
+        earlier_5_nonce
+    );
+    assert_eq!(harness.radio_states(), [AgentState::WscM2Pending; 2]);
+
+    harness.answer_m1(m1_count);
+    harness.answer_m1(m1_count + 1);
+    harness.settle();
+    assert_eq!(harness.radio_states(), [AgentState::OneWifiBssconfigInd; 2]);
+    assert!(!harness.core.orch.is_type_in_progress(CommandType::CfgRenew));
+}
+
 // intentional-difference:renew-all-radios
 // Upstream re-runs WSC only for the first radio of the Renew's band (em_agent.cpp:2400-2447).
 #[test]
