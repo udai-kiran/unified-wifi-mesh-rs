@@ -592,9 +592,10 @@ mod tests {
     use std::time::Duration;
 
     use em_cmd::admin::{AdminReply, AdminRequest, ErrorCode, Outcome};
-    use em_core::MsgIdCounter;
     use em_core::configuration::build_search;
+    use em_core::topology::{self, Bss, Radio};
     use em_core::wsc::{self, Identity, M1Params, Session};
+    use em_core::{CtrlState, MsgIdCounter};
     use em_crypto::rand::OsRandom;
     use em_db::{DeviceState, WriteOutcome, load_config_str, load_reset_str};
     use em_msg::bodies::{
@@ -1014,6 +1015,34 @@ mod tests {
         let m2_pass = rig.receive_search_then_m1();
         assert!(has_write(&m2_pass), "no M2 after the M1");
         rig.finish_writes(&m2_pass);
+
+        rig.advance(Duration::from_secs(1));
+        rig.pass();
+        let query_pass = rig.pass();
+        assert!(has_write(&query_pass), "no Topology Query after the M2");
+        let mid = *rig.app.role.query_mids[&AGENT].back().unwrap();
+        rig.finish_writes(&query_pass);
+        let bsses = [Bss {
+            bssid: RADIO,
+            ssid: b"front",
+            enabled: true,
+            interface_mac: RADIO,
+            band: FreqBand::BAND_5_GHZ,
+            haul_type: 0,
+            vap_mode: 0,
+        }];
+        let radios = [Radio {
+            ruid: RADIO,
+            bsses: &bsses,
+        }];
+        let response = topology::build_response(AGENT, &radios, mid, false).unwrap();
+        rig.receive_cmdu(&response);
+        rig.pass();
+        let radio = rig.app.role.nodes.radios_of(AGENT)[0];
+        assert_eq!(
+            rig.app.role.nodes.state(radio),
+            Some(CtrlState::TopoSynchronized)
+        );
 
         let mut reply = rig.request(AdminRequest::Revoke { al_mac: AGENT });
         assert!(has_write(&rig.pass()), "no Renew during the revoke pass");

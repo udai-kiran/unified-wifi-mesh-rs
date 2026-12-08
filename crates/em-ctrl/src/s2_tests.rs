@@ -21,7 +21,8 @@ use em_msg::{CmduHeader, TlvIter, readers, validate};
 use em_types::{FreqBand, MacAddr, MsgType, ProfileType, TlvType};
 
 use crate::admission::{Event, Step};
-use crate::{CtrlCore, Frame, M2Handoff};
+use crate::wake::WAKE_DEFER_LIMIT;
+use crate::{CtrlCore, EM_MAX_RADIO_PER_AGENT, Frame, M2Handoff};
 
 const CONTROLLER: MacAddr = MacAddr::new([2, 0, 0, 0, 0, 2]);
 const AGENT: MacAddr = MacAddr::new([2, 0, 0, 0, 0, 1]);
@@ -3043,6 +3044,17 @@ fn pending_device_with_two_radios() -> Harness {
     harness
 }
 
+/// A pending device whose two torn-down radios have synchronized.
+fn settled_pending_device_with_two_radios() -> Harness {
+    let mut harness = pending_device_with_two_radios();
+    harness.run_for(SECOND);
+    let mid = harness.last_query_mid(AGENT);
+    harness.response_with_zero_bsses(AGENT, &[RADIO_5, RADIO_24], mid);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSynchronized);
+    assert_eq!(harness.state(RADIO_24), CtrlState::TopoSynchronized);
+    harness
+}
+
 /// Records the frames queued by an admin call without advancing the scheduler.
 fn collect_admin_frames(harness: &mut Harness) {
     let offset = harness.offset();
@@ -3104,7 +3116,7 @@ fn retries_wait_while_unregistered() {
 #[test]
 fn an_approve_wakes_a_pending_device_until_every_radio_answers() {
     // Approval wakes every torn-down radio even if the first Renew is lost (0014 D17).
-    let mut harness = pending_device_with_two_radios();
+    let mut harness = settled_pending_device_with_two_radios();
     assert!(matches!(
         harness
             .core
@@ -3136,6 +3148,10 @@ fn a_revoke_wakes_the_device_and_its_m1_gets_tear_down() {
     harness.search(AGENT);
     let mut radio = harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
     assert_single_ssid_m2(&harness, AGENT, &mut radio.session, b"front");
+    harness.run_for(SECOND);
+    let mid = harness.last_query_mid(AGENT);
+    harness.response_with_bsses(AGENT, &[(RADIO_5, b"front")], mid);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSynchronized);
     harness.frames.clear();
 
     assert!(matches!(
@@ -3153,6 +3169,85 @@ fn a_revoke_wakes_the_device_and_its_m1_gets_tear_down() {
     let radio = harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
     assert_tear_down(&harness, AGENT, radio);
     assert!(harness.core.wakes.is_empty());
+}
+
+#[test]
+fn a_decision_forgets_the_expected_ssids_but_keeps_the_m1_baseline() {
+    // Revocation clears the expected SSIDs and preserves the wake baseline (0014 D6, erratum E10).
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(AGENT);
+    let mut radio = harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_single_ssid_m2(&harness, AGENT, &mut radio.session, b"front");
+    let sent = &harness.core.sent_m2[&key(RADIO_5)];
+    let (m1_mid, nonce) = (sent.m1_mid, sent.nonce);
+    harness.run_for(SECOND);
+    let mid = harness.last_query_mid(AGENT);
+    harness.response_with_bsses(AGENT, &[(RADIO_5, b"front")], mid);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSynchronized);
+
+    assert!(matches!(
+        harness
+            .core
+            .apply_admission(AGENT, Event::Revoke, harness.now),
+        Some(Ok(Step::Change { wake: true, .. }))
+    ));
+    let sent = &harness.core.sent_m2[&key(RADIO_5)];
+    assert_eq!(sent.ssids, Vec::<Vec<u8>>::new());
+    assert_eq!(sent.nonce, nonce);
+    assert_eq!(sent.m1_mid, m1_mid);
+    assert!(harness.core.wakes.contains_key(&AGENT));
+    assert_eq!(
+        harness.core.wakes[&AGENT].waiting[0].stale_m1,
+        Some((m1_mid, nonce))
+    );
+}
+
+#[test]
+fn after_a_revoke_a_response_still_showing_the_old_ssid_is_rejected() {
+    // A radio that retains its revoked BSS blocks synchronization (0014 D6, erratum E10).
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(AGENT);
+    let mut radio = harness.m1(AGENT, RADIO_24, FreqBand::BAND_2_4_GHZ);
+    assert_single_ssid_m2(&harness, AGENT, &mut radio.session, b"back");
+    harness.frames.clear();
+
+    assert!(matches!(
+        harness
+            .core
+            .apply_admission(AGENT, Event::Revoke, harness.now),
+        Some(Ok(Step::Change { wake: true, .. }))
+    ));
+    collect_admin_frames(&mut harness);
+    let radio = harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_tear_down(&harness, AGENT, radio);
+    harness.run_for(SECOND);
+    let mid = harness.last_query_mid(AGENT);
+
+    harness.response_with_bsses(AGENT, &[(RADIO_24, b"back")], mid);
+    assert_eq!(harness.state(RADIO_24), CtrlState::TopoSyncPending);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSyncPending);
+
+    harness.response_with_zero_bsses(AGENT, &[RADIO_24, RADIO_5], mid);
+    assert_eq!(harness.state(RADIO_24), CtrlState::TopoSynchronized);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSynchronized);
+}
+
+#[test]
+fn a_profile_change_forgets_the_old_profile_ssids() {
+    // A profile change clears the SSIDs sent under the old profile (0014 D6, erratum E10).
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(AGENT);
+    let mut radio = harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_single_ssid_m2(&harness, AGENT, &mut radio.session, b"front");
+
+    assert!(matches!(
+        harness
+            .core
+            .apply_admission(AGENT, Event::Approve { profile: 1 }, harness.now),
+        Some(Ok(Step::Change { wake: true, .. }))
+    ));
+    let sent = &harness.core.sent_m2[&key(RADIO_5)];
+    assert_eq!(sent.ssids, Vec::<Vec<u8>>::new());
 }
 
 #[test]
@@ -3196,17 +3291,17 @@ fn an_unchanged_approve_sends_no_renew() {
 }
 
 #[test]
-fn a_new_wake_replaces_a_running_one() {
-    // Re-approval replaces the running wake and starts a fresh five-send budget (0014 D17).
-    let mut harness = pending_device_with_two_radios();
+fn a_decision_during_a_running_wake_waits_for_it() {
+    // Re-approval waits for the running wake before starting its own (0014 D17, erratum E10).
+    let mut harness = settled_pending_device_with_two_radios();
     assert!(matches!(
         harness
             .core
             .apply_admission(AGENT, Event::Approve { profile: 0 }, harness.now),
         Some(Ok(Step::Change { wake: true, .. }))
     ));
-    harness.run_for(SECOND);
-    assert_eq!(harness.renews_to(AGENT), 2);
+    collect_admin_frames(&mut harness);
+    assert_eq!(harness.renews_to(AGENT), 1);
 
     assert!(matches!(
         harness
@@ -3215,9 +3310,531 @@ fn a_new_wake_replaces_a_running_one() {
         Some(Ok(Step::Change { wake: true, .. }))
     ));
     collect_admin_frames(&mut harness);
-    assert_eq!(harness.renews_to(AGENT), 3);
+    assert_eq!(harness.renews_to(AGENT), 1);
+    assert!(harness.core.deferred_wakes.contains_key(&AGENT));
+    harness.run_for(4 * SECOND);
+    assert_eq!(harness.renews_to(AGENT), 5);
+    harness.run_for(SECOND);
+    assert_eq!(harness.renews_to(AGENT), 6);
+    assert!(harness.core.deferred_wakes.is_empty());
+    assert!(harness.core.wakes.contains_key(&AGENT));
     harness.run_for(20 * SECOND);
-    assert_eq!(harness.renews_to(AGENT), 2 + 5);
+    assert_eq!(harness.renews_to(AGENT), 10);
+}
+
+#[test]
+fn a_revoke_while_the_device_settles_waits_and_then_tears_down_every_radio() {
+    // A current Response releases the deferral even when the old SSID makes it fail D6 (0014 erratum E10).
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(AGENT);
+    let mut radio = harness.m1(AGENT, RADIO_24, FreqBand::BAND_2_4_GHZ);
+    assert_single_ssid_m2(&harness, AGENT, &mut radio.session, b"back");
+    harness.frames.clear();
+
+    assert!(matches!(
+        harness
+            .core
+            .apply_admission(AGENT, Event::Revoke, harness.now),
+        Some(Ok(Step::Change { wake: true, .. }))
+    ));
+    collect_admin_frames(&mut harness);
+    assert_eq!(harness.renews_to(AGENT), 0);
+    assert!(harness.core.deferred_wakes.contains_key(&AGENT));
+    assert!(!harness.core.wakes.contains_key(&AGENT));
+
+    let radio = harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_tear_down(&harness, AGENT, radio);
+    harness.run_for(SECOND);
+    let mid = harness.last_query_mid(AGENT);
+    assert_eq!(harness.renews_to(AGENT), 0);
+
+    harness.response_with_bsses(AGENT, &[(RADIO_24, b"back")], mid);
+    assert_eq!(harness.state(RADIO_24), CtrlState::TopoSyncPending);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSyncPending);
+    assert_eq!(harness.renews_to(AGENT), 1);
+    assert!(harness.core.deferred_wakes.is_empty());
+    assert!(harness.core.wakes.contains_key(&AGENT));
+
+    for (radio, band) in [
+        (RADIO_24, FreqBand::BAND_2_4_GHZ),
+        (RADIO_5, FreqBand::BAND_5_GHZ),
+    ] {
+        harness.frames.retain(|(_, frame)| {
+            header_of(&frame.cmdu).msg_type != MsgType::AP_AUTOCONFIGURATION_WSC
+        });
+        let session = harness.m1(AGENT, radio, band);
+        assert_tear_down(&harness, AGENT, session);
+    }
+    assert!(harness.core.wakes.is_empty());
+    assert_eq!(
+        harness.core.sent_m2[&key(RADIO_24)].ssids,
+        Vec::<Vec<u8>>::new()
+    );
+    assert_eq!(
+        harness.core.sent_m2[&key(RADIO_5)].ssids,
+        Vec::<Vec<u8>>::new()
+    );
+}
+
+#[test]
+fn a_revoke_during_the_approval_wake_waits_for_it_and_the_answer() {
+    // The E9 item 6 sequence: a revoke while the approval wake waits for the sibling's M1 (0014 erratum E10).
+    let mut harness = settled_pending_device_with_two_radios();
+    assert!(matches!(
+        harness
+            .core
+            .apply_admission(AGENT, Event::Approve { profile: 0 }, harness.now),
+        Some(Ok(Step::Change { wake: true, .. }))
+    ));
+    collect_admin_frames(&mut harness);
+    assert_eq!(harness.renews_to(AGENT), 1);
+    assert!(harness.core.wakes.contains_key(&AGENT));
+
+    let mut radio = harness.m1(AGENT, RADIO_24, FreqBand::BAND_2_4_GHZ);
+    assert_single_ssid_m2(&harness, AGENT, &mut radio.session, b"back");
+    let waiting = &harness.core.wakes[&AGENT].waiting;
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].key, key(RADIO_5));
+
+    harness.run_for(Duration::from_millis(500));
+    assert_eq!(harness.renews_to(AGENT), 1);
+    let waiting = &harness.core.wakes[&AGENT].waiting;
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].key, key(RADIO_5));
+
+    assert!(matches!(
+        harness
+            .core
+            .apply_admission(AGENT, Event::Revoke, harness.now),
+        Some(Ok(Step::Change { wake: true, .. }))
+    ));
+    collect_admin_frames(&mut harness);
+    assert_eq!(harness.renews_to(AGENT), 1);
+    assert!(harness.core.deferred_wakes.contains_key(&AGENT));
+    assert!(harness.core.wakes.contains_key(&AGENT));
+
+    harness
+        .frames
+        .retain(|(_, frame)| header_of(&frame.cmdu).msg_type != MsgType::AP_AUTOCONFIGURATION_WSC);
+    let radio = harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_tear_down(&harness, AGENT, radio);
+    assert!(harness.core.wakes.is_empty());
+    assert!(harness.core.deferred_wakes.contains_key(&AGENT));
+    assert_eq!(harness.renews_to(AGENT), 1);
+
+    harness.run_for(SECOND);
+    assert_eq!(harness.renews_to(AGENT), 1);
+    let mid = harness.last_query_mid(AGENT);
+    harness.response_with_bsses(AGENT, &[(RADIO_24, b"back")], mid);
+    assert_eq!(harness.state(RADIO_24), CtrlState::TopoSyncPending);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSyncPending);
+    assert_eq!(harness.renews_to(AGENT), 2);
+    assert!(harness.core.deferred_wakes.is_empty());
+    assert!(harness.core.wakes.contains_key(&AGENT));
+
+    for (radio, band) in [
+        (RADIO_24, FreqBand::BAND_2_4_GHZ),
+        (RADIO_5, FreqBand::BAND_5_GHZ),
+    ] {
+        harness.frames.retain(|(_, frame)| {
+            header_of(&frame.cmdu).msg_type != MsgType::AP_AUTOCONFIGURATION_WSC
+        });
+        let radio = harness.m1(AGENT, radio, band);
+        assert_tear_down(&harness, AGENT, radio);
+    }
+    assert!(harness.core.wakes.is_empty());
+    assert_eq!(
+        harness.core.sent_m2[&key(RADIO_24)].ssids,
+        Vec::<Vec<u8>>::new()
+    );
+    assert_eq!(
+        harness.core.sent_m2[&key(RADIO_5)].ssids,
+        Vec::<Vec<u8>>::new()
+    );
+}
+
+#[test]
+fn a_deferred_wake_starts_once_the_device_synchronizes() {
+    // An accepted Topology Response starts the wake in the same receive call (0014 erratum E10).
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(AGENT);
+    let mut radio = harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_single_ssid_m2(&harness, AGENT, &mut radio.session, b"front");
+
+    assert!(matches!(
+        harness
+            .core
+            .apply_admission(AGENT, Event::Revoke, harness.now),
+        Some(Ok(Step::Change { wake: true, .. }))
+    ));
+    collect_admin_frames(&mut harness);
+    assert_eq!(harness.renews_to(AGENT), 0);
+    assert!(harness.core.deferred_wakes.contains_key(&AGENT));
+
+    harness.run_for(SECOND);
+    let mid = harness.last_query_mid(AGENT);
+    harness.response_with_zero_bsses(AGENT, &[RADIO_5], mid);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSynchronized);
+    assert_eq!(harness.renews_to(AGENT), 1);
+    assert!(harness.core.deferred_wakes.is_empty());
+}
+
+#[test]
+fn a_deferred_wake_starts_at_the_time_limit() {
+    // The time limit starts a wake even while the radio is still settling (0014 erratum E10).
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(AGENT);
+    let mut radio = harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_single_ssid_m2(&harness, AGENT, &mut radio.session, b"front");
+
+    let frame_count = harness.frames.len();
+    harness.run_for(Duration::from_millis(130));
+    assert_eq!(harness.frames.len(), frame_count);
+    assert!(matches!(
+        harness
+            .core
+            .apply_admission(AGENT, Event::Revoke, harness.now),
+        Some(Ok(Step::Change { wake: true, .. }))
+    ));
+    let decided = harness.offset();
+    collect_admin_frames(&mut harness);
+    assert_eq!(harness.renews_to(AGENT), 0);
+    let due = harness.now + WAKE_DEFER_LIMIT;
+    assert_eq!(harness.core.deferred_wakes[&AGENT].due, due);
+    assert!(harness.core.next_deadline().is_some_and(|d| d <= due));
+
+    harness.run_for(WAKE_DEFER_LIMIT + Duration::from_millis(200));
+    let renews = harness.frames_of(MsgType::AP_AUTOCONFIGURATION_RENEW);
+    assert_eq!(renews.len(), 1);
+    assert_eq!(renews[0].1.remote, AGENT);
+    assert_eq!(renews[0].0, decided + WAKE_DEFER_LIMIT);
+    assert!(harness.core.deferred_wakes.is_empty());
+}
+
+/// Verifies that a deferred wake replaces the old episode before a coincident retry.
+#[test]
+fn a_retry_due_at_the_deferral_limit_sends_one_renew() {
+    // The replacement sends the only Renew at the deferral limit (0014 erratum E10).
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(AGENT);
+    let mut radio = harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_single_ssid_m2(&harness, AGENT, &mut radio.session, b"front");
+    assert!(matches!(
+        harness
+            .core
+            .apply_admission(AGENT, Event::Revoke, harness.now),
+        Some(Ok(Step::Change { wake: true, .. }))
+    ));
+    let due = harness.core.deferred_wakes[&AGENT].due;
+    assert_eq!(due, harness.now + WAKE_DEFER_LIMIT);
+
+    harness.run_for(WAKE_DEFER_LIMIT.checked_sub(2 * SECOND).unwrap());
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSyncPending);
+    assert_eq!(harness.renews_to(AGENT), 0);
+    // This stands in for the 40 s cancel's wake.
+    harness.core.start_wake(AGENT, harness.now);
+    collect_admin_frames(&mut harness);
+    assert_eq!(harness.renews_to(AGENT), 1);
+
+    harness.run_for(2 * SECOND + Duration::from_millis(200));
+    let due_offset = due - harness.start;
+    assert_eq!(
+        harness
+            .frames_of(MsgType::AP_AUTOCONFIGURATION_RENEW)
+            .into_iter()
+            .filter(|(offset, frame)| *offset == due_offset && frame.remote == AGENT)
+            .count(),
+        1
+    );
+    assert!(harness.core.deferred_wakes.is_empty());
+    assert_eq!(harness.core.wakes[&AGENT].sent, 1);
+    assert_eq!(harness.renews_to(AGENT), 3);
+
+    harness.run_for(10 * SECOND);
+    assert_eq!(harness.renews_to(AGENT), 7);
+}
+
+#[test]
+fn a_malformed_response_does_not_release_a_deferred_wake() {
+    // A matching MID counts only when the Response parses fully (0014 erratum E10).
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(AGENT);
+    let mut radio = harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_single_ssid_m2(&harness, AGENT, &mut radio.session, b"front");
+    assert!(matches!(
+        harness
+            .core
+            .apply_admission(AGENT, Event::Revoke, harness.now),
+        Some(Ok(Step::Change { wake: true, .. }))
+    ));
+    harness.run_for(SECOND);
+    let mid = harness.last_query_mid(AGENT);
+
+    let view = [Radio {
+        ruid: RADIO_5,
+        bsses: &[],
+    }];
+    let mut cmdu = topology::build_response(AGENT, &view, mid, false).unwrap();
+    let (_, tlvs) = CmduHeader::parse(&cmdu).unwrap();
+    let first = TlvIter::new(tlvs).next().unwrap().unwrap();
+    assert_eq!(first.tlv_type, TlvType::DEVICE_INFORMATION);
+    let start = cmdu.len() - tlvs.len();
+    let end = start + 3 + first.value.len();
+    drop(cmdu.drain(start..end));
+    assert!(matches!(
+        topology::parse_response(&cmdu, &harness.core.networks.ssids(), 3),
+        Err(topology::Error::InvalidMessage)
+    ));
+
+    harness.send(AGENT, &cmdu);
+    assert_eq!(harness.renews_to(AGENT), 0);
+    assert!(!harness.core.deferred_wakes[&AGENT].answered);
+
+    let bsses = [
+        Bss {
+            bssid: radio_mac(1, 0),
+            ssid: b"elsewhere",
+            enabled: true,
+            interface_mac: radio_mac(1, 0),
+            band: FreqBand::BAND_5_GHZ,
+            haul_type: 0,
+            vap_mode: 0,
+        },
+        Bss {
+            bssid: radio_mac(1, 1),
+            ssid: b"front",
+            enabled: true,
+            interface_mac: radio_mac(1, 1),
+            band: FreqBand::BAND_5_GHZ,
+            haul_type: 0,
+            vap_mode: 0,
+        },
+    ];
+    let view = [Radio {
+        ruid: RADIO_5,
+        bsses: &bsses,
+    }];
+    let mut cmdu = topology::build_response(AGENT, &view, mid, false).unwrap();
+    // The builder rejects embedded NULs. Patch the first front SSID (in AP Operational BSS).
+    let front = cmdu
+        .windows(b"front\0".len())
+        .position(|bytes| bytes == b"front\0")
+        .unwrap();
+    cmdu[front + 1] = 0;
+    assert!(matches!(
+        topology::parse_response(&cmdu, &[b"elsewhere"], 3),
+        Err(topology::Error::InvalidMessage)
+    ));
+    assert!(matches!(
+        topology::parse_response(&cmdu, &harness.core.networks.ssids(), 3),
+        Err(topology::Error::SsidMismatch)
+    ));
+    harness.send(AGENT, &cmdu);
+    assert_eq!(harness.renews_to(AGENT), 0);
+    assert!(!harness.core.deferred_wakes[&AGENT].answered);
+
+    let view = [Radio {
+        ruid: RADIO_5,
+        bsses: &bsses[..1],
+    }];
+    let cmdu = topology::build_response(AGENT, &view, mid, false).unwrap();
+    assert!(topology::parse_response(&cmdu, &[b"elsewhere"], 3).is_ok());
+    assert!(matches!(
+        topology::parse_response(&cmdu, &harness.core.networks.ssids(), 3),
+        Err(topology::Error::SsidMismatch)
+    ));
+    harness.send(AGENT, &cmdu);
+    assert_eq!(harness.renews_to(AGENT), 0);
+    assert!(!harness.core.deferred_wakes[&AGENT].answered);
+
+    harness.response_with_zero_bsses(AGENT, &[RADIO_5], mid);
+    assert_eq!(harness.renews_to(AGENT), 1);
+    assert!(harness.core.deferred_wakes.is_empty());
+}
+
+#[test]
+fn an_answer_before_a_later_m2_does_not_release_the_wake() {
+    // An M2 invalidates an answer recorded during a running wake (0014 erratum E10).
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(AGENT);
+    let mut radio = harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_single_ssid_m2(&harness, AGENT, &mut radio.session, b"front");
+    assert!(matches!(
+        harness
+            .core
+            .apply_admission(AGENT, Event::Revoke, harness.now),
+        Some(Ok(Step::Change { wake: true, .. }))
+    ));
+
+    // This stands in for the 40 s cancel's wake, which is not deferred.
+    harness.core.start_wake(AGENT, harness.now);
+    collect_admin_frames(&mut harness);
+    assert_eq!(harness.renews_to(AGENT), 1);
+    harness.run_for(SECOND);
+    let mid = harness.last_query_mid(AGENT);
+    harness.response_with_zero_bsses(AGENT, &[RADIO_5], mid);
+    assert!(harness.core.wakes.contains_key(&AGENT));
+    assert!(harness.core.deferred_wakes[&AGENT].answered);
+
+    let renews = harness.renews_to(AGENT);
+    harness
+        .frames
+        .retain(|(_, frame)| header_of(&frame.cmdu).msg_type != MsgType::AP_AUTOCONFIGURATION_WSC);
+    let radio = harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_tear_down(&harness, AGENT, radio);
+    assert!(harness.core.wakes.is_empty());
+    assert!(!harness.core.deferred_wakes[&AGENT].answered);
+    assert_eq!(harness.renews_to(AGENT), renews);
+}
+
+/// Verifies that a Tear Down for a refused radio invalidates a recorded answer.
+#[test]
+fn a_stateless_tear_down_clears_the_answer() {
+    // An M2 from the radio-cap refusal path clears the answer (0014 erratum E10).
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(AGENT);
+    let cap = u8::try_from(EM_MAX_RADIO_PER_AGENT).unwrap();
+    let mut radio = harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_single_ssid_m2(&harness, AGENT, &mut radio.session, b"front");
+    // Fill the cap before revoking. Every radio must be pending for a device-wide Query.
+    let mut radios = vec![RADIO_5];
+    for n in 1..cap {
+        let extra = radio_mac(1, n);
+        harness.m1(AGENT, extra, FreqBand::BAND_5_GHZ);
+        radios.push(extra);
+    }
+    assert_eq!(
+        harness.core.nodes.radios_of(AGENT).len(),
+        EM_MAX_RADIO_PER_AGENT
+    );
+    assert!(matches!(
+        harness
+            .core
+            .apply_admission(AGENT, Event::Revoke, harness.now),
+        Some(Ok(Step::Change { wake: true, .. }))
+    ));
+
+    // This stands in for the 40 s cancel's wake.
+    harness.core.start_wake(AGENT, harness.now);
+    collect_admin_frames(&mut harness);
+    harness.run_for(SECOND);
+    let mid = harness.last_query_mid(AGENT);
+    harness.response_with_zero_bsses(AGENT, &radios, mid);
+    for radio in radios {
+        assert_eq!(harness.state(radio), CtrlState::TopoSynchronized);
+    }
+    assert!(harness.core.wakes.contains_key(&AGENT));
+    assert!(harness.core.deferred_wakes[&AGENT].answered);
+
+    harness.frames.clear();
+    let extra = radio_mac(1, cap);
+    let refused = harness.m1(AGENT, extra, FreqBand::BAND_5_GHZ);
+    assert_tear_down(&harness, AGENT, refused);
+    harness.assert_radio_absent(extra);
+    assert!(harness.core.wakes.contains_key(&AGENT));
+    assert!(!harness.core.deferred_wakes[&AGENT].answered);
+}
+
+#[test]
+fn a_later_decision_restarts_the_deferral() {
+    // Revocation restarts the deferral begun by a profile change (0014 erratum E10).
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(AGENT);
+    let mut radio = harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_single_ssid_m2(&harness, AGENT, &mut radio.session, b"front");
+    assert!(matches!(
+        harness
+            .core
+            .apply_admission(AGENT, Event::Approve { profile: 1 }, harness.now),
+        Some(Ok(Step::Change { wake: true, .. }))
+    ));
+    let first_due = harness.now + WAKE_DEFER_LIMIT;
+    assert_eq!(harness.core.deferred_wakes[&AGENT].due, first_due);
+
+    harness.run_for(9 * SECOND);
+    // This stands in for the 40 s cancel's wake.
+    harness.core.start_wake(AGENT, harness.now);
+    collect_admin_frames(&mut harness);
+    harness.run_for(SECOND);
+    let mid = harness.last_query_mid(AGENT);
+    harness.response_with_bsses(AGENT, &[(RADIO_5, b"front")], mid);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSyncPending);
+    assert!(harness.core.wakes.contains_key(&AGENT));
+    assert!(harness.core.deferred_wakes[&AGENT].answered);
+
+    assert!(matches!(
+        harness
+            .core
+            .apply_admission(AGENT, Event::Revoke, harness.now),
+        Some(Ok(Step::Change { wake: true, .. }))
+    ));
+    let due = harness.now + WAKE_DEFER_LIMIT;
+    assert!(due > first_due);
+    let deferred = &harness.core.deferred_wakes[&AGENT];
+    assert_eq!(deferred.due, due);
+    assert!(!deferred.answered);
+
+    harness.run_for(5 * SECOND);
+    assert!(harness.now < due);
+    assert!(harness.core.wakes.is_empty());
+    assert_eq!(harness.core.deferred_wakes[&AGENT].due, due);
+    assert_eq!(harness.renews_to(AGENT), 5);
+    harness.run_for(first_due + SECOND - harness.now);
+    assert_eq!(harness.renews_to(AGENT), 5);
+    harness.run_for(due + Duration::from_millis(200) - harness.now);
+    assert_eq!(harness.renews_to(AGENT), 6);
+    assert!(harness.core.deferred_wakes.is_empty());
+}
+
+#[test]
+fn a_decision_on_a_settled_device_wakes_at_once() {
+    // A settled device can wake immediately after the decision (0014 erratum E10).
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(AGENT);
+    let mut radio = harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert_single_ssid_m2(&harness, AGENT, &mut radio.session, b"front");
+    harness.run_for(SECOND);
+    let mid = harness.last_query_mid(AGENT);
+    harness.response_with_bsses(AGENT, &[(RADIO_5, b"front")], mid);
+    assert_eq!(harness.state(RADIO_5), CtrlState::TopoSynchronized);
+
+    assert!(matches!(
+        harness
+            .core
+            .apply_admission(AGENT, Event::Revoke, harness.now),
+        Some(Ok(Step::Change { wake: true, .. }))
+    ));
+    collect_admin_frames(&mut harness);
+    assert_eq!(harness.renews_to(AGENT), 1);
+    assert!(harness.core.deferred_wakes.is_empty());
+}
+
+#[test]
+fn a_forgotten_device_evicted_while_deferred_leaves_no_deferred_wake() {
+    // Eviction drops the deferred wake of a forgotten device (0014 erratum E10).
+    let mut harness = Harness::gated(PER_DEVICE_RESET);
+    harness.search(AGENT);
+    harness.m1(AGENT, RADIO_5, FreqBand::BAND_5_GHZ);
+    assert!(matches!(
+        harness
+            .core
+            .apply_admission(AGENT, Event::Revoke, harness.now),
+        Some(Ok(Step::Change { wake: true, .. }))
+    ));
+    assert!(harness.core.deferred_wakes.contains_key(&AGENT));
+    assert!(matches!(
+        harness
+            .core
+            .apply_admission(AGENT, Event::Forget, harness.now),
+        Some(Ok(Step::Change { wake: false, .. }))
+    ));
+
+    fill_models(&mut harness, 255);
+    assert!(harness.core.peer(AGENT).is_some());
+    assert!(harness.core.deferred_wakes.contains_key(&AGENT));
+    harness.search(filler_agent(1000));
+    assert!(harness.core.peer(AGENT).is_none());
+    assert!(harness.core.deferred_wakes.is_empty());
 }
 
 #[test]

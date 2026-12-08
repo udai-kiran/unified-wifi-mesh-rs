@@ -101,12 +101,26 @@ both modes. `CtrlRules::transient` (the 40 s path of a radio in `topo_sync_pendi
 radio `misconfigured` and emit `RoleEffect::Renew`; the core turns each one into
 `start_wake` for the radio's owner. `CtrlCore::apply_admission` (called by the admin requests,
 see "Admin socket and save") applies a D15 transition and, when it asks for a wake and the device has radio
-nodes, calls `start_wake` too.
+nodes, calls `start_wake` too, but only when the device is settled (erratum E10). A decision that asks
+for a wake first empties the SSID list of each radio's `sent_m2` record, keeping the M1 MID and nonce
+(the stale-M1 baseline), so the D6 check rejects a Response that still reports an old SSID. The device is
+settled when it has no running episode and no radio in `wsc_m1_pending`, `wsc_m2_sent` or
+`topo_sync_pending`. Otherwise the wake waits in `CtrlCore::deferred_wakes`. It starts at the end of
+`received` or `tick` once the device settles, or once the agent has answered with no episode running, or at
+`WAKE_DEFER_LIMIT` (25 s) in any case. An answer is a Topology Response that arrives while a radio of the
+agent is in `topo_sync_pending`, passes the Query-MID check and that `topology::parse_response` accepts
+(other TLV bodies are framed but not decoded), accepted or rejected by D6 (a heuristic: the agent normally answers only after its WSC
+exchange); every M2 hand-off to the agent, the stateless Tear Down included, clears it. `tick` starts
+deferred wakes before and after `wake_tick`, so a replacement due now is sent instead of the old retry. A later decision that asks for a wake restarts the deferral (new deadline, no answer; `forget` does not); an
+eviction drops it. At the limit the deferred wake replaces a running episode.
+Without this, Renews sent while the agent's earlier `cfg_renew` ran were all refused and a revoked radio
+could keep its credentials (E9 item 6). The 40 s cancel's wake is not deferred.
 
 `start_wake` takes every radio of the device as waiting, with the CMDU MID and nonce of its last
 answered M1 (recorded only with the section), and sends the first Renew to the device at once (while unregistered, on the first tick
 after registration). A second start in the same instant as a running episode's does nothing; a
-later one replaces the episode with a fresh five. Each Renew carries the band of the first
+later one (the 40 s cancel) replaces the episode with a fresh five. An admin decision waits for the
+running episode instead (E10). Each Renew carries the band of the first
 radio still waiting. The retries go out 1 s apart on the episode's own deadline, five Renews in
 all, only while registered. A radio stops waiting when an M1 that is not a copy of that one (same MID
 and nonce, a heuristic; upstream agents reuse the nonce, 0014 E6) is answered through the radio flow (the M2 is handed over, Tear Down included); when none is left the
@@ -215,7 +229,8 @@ band bullet at the end of the per-device section, which applies in both modes.
   peer model (upstream drops it when the radio is new, `em_ctrl.cpp:1254-1257`, and handles it with the
   existing node's model when the radio is known, `:1248-1253`), at the four-radio cap naming a new radio, or (non-admitted)
   naming another agent's radio gets a Tear Down built from the M1 alone, logged with its reason, and
-  changes no controller state, so that radio does not enter topology synchronization; the device's
+  changes no radio, link or Query-MID state, so that radio does not enter topology synchronization (it
+  only clears the answer of a deferred admin wake, E10); the device's
   other radios are unaffected (I12, E3 item 7).
   Only an admitted device's M1 refreshes its model in the eviction order (I13).
 - Per-device M2 and Topology check (0014 D5, D6, D17, erratum E4), with the section only:
@@ -224,8 +239,8 @@ band bullet at the end of the per-device section, which applies in both modes.
   - Per radio, the SSIDs the last M2 carried and the answered M1's nonce are recorded.
   - `topology-ssid-per-device`: each reported radio with a BSS must be the agent's and each SSID in the
     AP Operational BSS TLV must have been sent to that radio (the BSS Configuration Report is not checked, as upstream); a configured BSS missing from the report is not a mismatch.
-  - `topology-response-mid`: a Response must answer a Query sent since the agent's last M2 (the last
-    64 MIDs are kept); others are ignored. A move clears the old owner's MIDs.
+  - `topology-response-mid`: a Response must answer a Query sent since the agent's last radio-flow M2
+    (the last 64 MIDs are kept; a stateless Tear Down does not clear them); others are ignored. A move clears the old owner's MIDs.
   - `topology-mismatch-not-latched`: a mismatch rejects the Response without setting the mismatch flag,
     so the next Query or the 40 s cancel recovers (J6). Limits in E4: steady unrelated traffic can postpone
     the cancel, a Renew answered with a fresh M1 starts a new episode, an earlier conforming report on a kept
@@ -259,7 +274,8 @@ ignored in a Search (E7 item 15). The client is `em-cli`; the wire format is `em
   answer. Approve is applied only after its save is durable on disk: the core previews the transition,
   splices the would-be table (`em_db::splice_devices`), and replies once the write has renamed the
   file; a failed save replies `save-failed` and changes nothing. Reject, revoke and forget apply at
-  once (a revoke's wake goes out in the same pass), then save; a failed save keeps them in force,
+  once (a revoke's first Renew goes out in the same pass when the device has radio nodes, is settled and
+  the controller is registered; an unsettled device's wake is deferred, E10), then save; a failed save keeps them in force,
   replies `save-failed-in-force` and retries every 10 s, as does a failed internal save. One save at a
   time: another mutating request replies `busy`. After `changed-on-disk` approves are refused until
   restart (M11). AutoRejected entries dropped by the byte budget leave the table only after the rename.
@@ -365,9 +381,15 @@ Renews per device, the retry (an M1 from every radio, a move and an eviction sto
 cancel starts a fresh five; counts per device; the band of the first waiting radio; no retry
 while unregistered, all five kept for a cancel while unregistered, the give-up after the fifth also
 while unregistered; overlapping episodes of two devices; a stale pre-wake M1, a failed hand-off and a
-move of one radio do not end the episode), the admin wake (approve, revoke, re-approve
-replacing a running wake, no wake without radio nodes or for an unchanged approve, nothing
-without the section), the per-agent 40 s age, the cancel scoped to one agent, and a
+move of one radio do not end the episode), the admin wake (approve, revoke, a decision
+during a running wake waits for it, no wake without radio nodes or for an unchanged approve, nothing
+without the section; E10: the expected SSIDs forgotten with the MID and nonce kept, a Response with the
+revoked SSID rejected, the revoke during a settling device and during the approval wake each ending with Tear Down M2s to every
+radio, release
+when the device synchronizes or at the 25 s limit (off the tick grid), at once on a settled device, dropped
+at eviction, not released by a malformed Response, one with an SSID outside the network list or an answer
+from before a later M2 (radio flow or stateless Tear Down), restarted by a later decision that also clears
+a recorded answer, one Renew when a retry falls on the limit), the per-agent 40 s age, the cancel scoped to one agent, and a
 new `em_config` after the cancel.
 
 The replay tests (`replay_same_seed_gives_identical_output`, `replay_core_seed_reaches_m2`, 0016

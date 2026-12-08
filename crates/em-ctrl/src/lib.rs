@@ -26,7 +26,7 @@ use em_utils::SortedVecMap;
 use crate::admission::Admissions;
 use crate::networks::Networks;
 use crate::rules::{CtrlNodes, CtrlRules};
-use crate::wake::Wake;
+use crate::wake::{DeferredWake, Wake};
 
 mod actor;
 mod admin;
@@ -174,6 +174,9 @@ pub struct CtrlCore<R: RandomSource = ProductionRandom> {
     proto_deadlines: Vec<NodeDeadline>,
     /// The Renew retry episode of each device (0014 D17, D18). No entry means no episode.
     wakes: SortedVecMap<MacAddr, Wake>,
+    /// Admin decisions' wakes waiting for their device to settle (0014 erratum E10).
+    /// No entry means none deferred.
+    deferred_wakes: SortedVecMap<MacAddr, DeferredWake>,
     orch_deadline: Option<Instant>,
     /// Frames produced by the current input, taken by its entry point.
     outbox: Vec<Frame>,
@@ -237,6 +240,7 @@ impl<R: RandomSource> CtrlCore<R> {
             },
             proto_deadlines: Vec::new(),
             wakes: SortedVecMap::new(),
+            deferred_wakes: SortedVecMap::new(),
             orch_deadline: None,
             outbox: Vec::new(),
         }
@@ -328,6 +332,7 @@ impl<R: RandomSource> CtrlCore<R> {
                 tracing::debug!(?msg_type, %remote, "ignoring CMDU the controller does not handle");
             }
         }
+        self.start_settled_wakes(now);
         std::mem::take(&mut self.outbox)
     }
 
@@ -352,7 +357,11 @@ impl<R: RandomSource> CtrlCore<R> {
                 self.dispatch_proto_tick(key, now);
             }
         }
+        // A deferred wake due now replaces a running episode before that episode's retry, and one
+        // released by an episode that ends in this tick starts after it (0014 erratum E10).
+        self.start_settled_wakes(now);
         self.wake_tick(now);
+        self.start_settled_wakes(now);
         std::mem::take(&mut self.outbox)
     }
 
@@ -372,6 +381,7 @@ impl<R: RandomSource> CtrlCore<R> {
             self.orch_deadline,
             radio_work,
             self.wake_deadline(),
+            self.deferred_wake_deadline(),
             admission,
             self.admin_store
                 .as_ref()
@@ -474,6 +484,7 @@ impl<R: RandomSource> CtrlCore<R> {
         self.models.remove(&evicted);
         self.query_mids.remove(&evicted);
         self.wakes.remove(&evicted);
+        self.deferred_wakes.remove(&evicted);
         let radios = self.nodes.radios_of(evicted);
         for radio in &radios {
             self.remove_em_config_chain(*radio, now);

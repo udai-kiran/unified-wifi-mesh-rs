@@ -365,6 +365,7 @@ impl<R: RandomSource> CtrlCore<R> {
             tracing::warn!(%radio, "M2 hand-off failed, no state change");
             return;
         }
+        self.deferred_wake_m2_sent(remote);
         tracing::info!(%radio, agent = %remote, reason, "M1 answered with Tear Down");
     }
 
@@ -405,6 +406,7 @@ impl<R: RandomSource> CtrlCore<R> {
                 },
             );
             self.query_mids.remove(&remote);
+            self.deferred_wake_m2_sent(remote);
         }
         tracing::info!(radio = %key.mac, mid, m2s = m2_count, build_us, "M2 sent");
         if let Some(reason) = gate_reason {
@@ -602,6 +604,12 @@ impl<R: RandomSource> CtrlCore<R> {
         }
         let ssids = self.networks.ssids();
         let result = topology::parse_response(cmdu, &ssids, 3);
+        // Only a Response that parses fully shows the agent answered after its renew; D6 may still
+        // reject its SSIDs (0014 erratum E10). An SSID outside the network list stops the parse early,
+        // so it does not count.
+        if result.is_ok() {
+            self.deferred_wake_answered(remote);
+        }
         let mismatch = result
             .as_ref()
             .ok()

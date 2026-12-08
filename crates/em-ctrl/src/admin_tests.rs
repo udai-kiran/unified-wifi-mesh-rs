@@ -79,7 +79,7 @@ fn attach_radios(core: &mut Core, agent_al: MacAddr) {
         };
         core.nodes.table.insert(Node::new(
             key,
-            CtrlState::WscM1Pending,
+            CtrlState::TopoSynchronized,
             3,
             Some(FreqBand::BAND_5_GHZ),
         ));
@@ -90,6 +90,7 @@ fn attach_radios(core: &mut Core, agent_al: MacAddr) {
                 ssid_mismatch: false,
             },
         );
+        assert_eq!(core.nodes.state(key), Some(CtrlState::TopoSynchronized));
     }
 }
 

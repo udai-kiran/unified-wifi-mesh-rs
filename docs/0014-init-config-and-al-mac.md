@@ -1120,10 +1120,108 @@ answering in `onewifi_bssconfig_ind` match upstream, and the outcome is correct.
 
      Recorded in STATUS.
 
+     Partly addressed by E10 (detect, plus a deferred wake in place of retry); confirm stays open.
 
+### E10 (2026-12-06): an admin wake waits for the device to settle, and a decision forgets the expected SSIDs (Stage 3 brief 10)
+
+User decision (2026-12-06): fix E9 item 6 with a deferred admin wake and the "detect" part; "confirm" stays open. Admin
+decisions and their wakes are port-only (D16, D17), so there is no upstream behaviour to keep.
+
+1. **N1, detect.** Every admin decision that asks for a wake (`Step::Change { wake: true }`: approve, profile change, revoke)
+   first empties the SSID list of each of the device's `sent_m2` records (`crates/em-ctrl/src/wake.rs`,
+   `forget_expected_ssids`). The M1 MID and nonce stay, because `start_wake` uses them as the stale-M1 baseline (E6). Until a
+   new M2 to a radio records its list, the D6 check rejects a Topology Response that still reports one of the old SSIDs
+   (`SSID not sent to this radio`). The rejected Response leaves the radios in `topo_sync_pending`, so the existing recovery
+   applies: the next Query, then the 40 s `em_config` cancel and its wake.
+2. **N2, defer.** `apply_admission` starts the wake at once only when the device is settled: no running episode for it and no
+   radio in `wsc_m1_pending`, `wsc_m2_sent` or `topo_sync_pending`. Otherwise it records a deferred wake
+   (`CtrlCore::deferred_wakes`). The deferred wake starts, in the same call, at the end of `received` or `tick` when:
+   - there is no running episode, and either no radio is in those states or the agent has answered since the deferral.
+     An answer is a Topology Response that arrives while a radio of the agent is in `topo_sync_pending` (the handler
+     ignores it otherwise), passes the Query-MID check and that `topology::parse_response` accepts
+     (CMDU validation, Device Information and AP Operational BSS decoded, every SSID checked against the network list),
+     whether or not D6 then accepts its SSIDs. Other TLV bodies are framed but not decoded. A Response with an error
+     the parser detects does not count, nor does one with an SSID outside the network list: the parser stops at that
+     SSID without checking the rest. Every M2 hand-off to the agent (the radio flow's and the stateless Tear Down) clears
+     the answer, because the answer describes the configuration before that M2; or
+   - `WAKE_DEFER_LIMIT` (25 s) has passed since the decision, whatever the state. The limit covers the agent's `cfg_renew`
+     and `onewifi_cb` limits (each restarts after more than 10 s) with a margin.
+
+   A later decision that asks for a wake (not `forget`) restarts the deferral with a new deadline and no answer, so a
+   revoke never inherits an earlier decision's nearly expired deadline. An admin decision does not replace a running
+   episode; it waits for it (this replaces the "a later start replaces the episode" rule of E6 for admin wakes). The
+   exception is the time limit: there the deferred wake's `start_wake` replaces a running episode with a fresh five.
+   `tick` starts deferred wakes both before `wake_tick` (so a replacement due now goes out instead of the old episode's
+   retry, not as well) and after it (so a wake released by an episode that ends in this tick starts at once). The 40 s
+   cancel's wake is not deferred. An eviction drops the deferred wake.
+3. **Why the answered Response counts (a heuristic).** The port's agent answers a Topology Query only when its radios have
+   passed the WSC exchange, from `onewifi_bssconfig_ind` on (upstream's gate, `em_configuration.cpp:6567-6592`, also admits
+   `wsc_m2_processed`; the port also refuses `autoconfig_renew_pending`, E5 item 5), so its WSC renew is normally over.
+   The one exception, a Renew queued behind `onewifi_cb` (E9), needs a Renew the agent accepted. That Renew came from an
+   episode, which usually still runs and keeps the wake deferred. If the episode has already given up, the deferred
+   wake's first Renews can be refused, but the queued renew itself re-runs WSC on every radio, and its M2s carry the
+   current decision.
+4. **The E9 scenario now.** Revoke while the approval renew runs: the wake is deferred. The sibling's late M1 gets a Tear Down.
+   The agent then answers a Query with the credential BSS still on the first radio. D6 rejects it (N1), and the answer
+   releases the deferred wake (N2). By the heuristic of item 3 the agent's renew is over, so it should accept the Renew, and
+   both radios re-run WSC and get a Tear Down. The unit test shows the controller's side: the Renew goes out on the
+   answer, and the M1s that follow get Tear Down M2s.
+5. **Tests** (`crates/em-ctrl/src/s2_tests.rs`):
+   - New:
+     - `a_decision_forgets_the_expected_ssids_but_keeps_the_m1_baseline`
+     - `after_a_revoke_a_response_still_showing_the_old_ssid_is_rejected`
+     - `a_profile_change_forgets_the_old_profile_ssids`
+     - `a_revoke_during_the_approval_wake_waits_for_it_and_the_answer` (the E9 sequence: the revoke arrives while the
+       approval wake waits for the sibling's M1; the sibling's Tear Down ends that episode, and the D6-rejected answer
+       then releases the wake)
+     - `a_revoke_while_the_device_settles_waits_and_then_tears_down_every_radio` (the E9 scenario in the controller core; the
+       agent is modelled by the test's M1s and Responses, so the agent's acceptance of the Renew and its apply are not shown
+       here)
+     - `a_deferred_wake_starts_once_the_device_synchronizes`
+     - `a_deferred_wake_starts_at_the_time_limit` (the decision is off the 250 ms and 1 s tick grid, and the Renew must go out
+       exactly at the limit, so the deadline must be scheduled by `next_deadline`)
+     - `a_decision_on_a_settled_device_wakes_at_once`
+     - `a_forgotten_device_evicted_while_deferred_leaves_no_deferred_wake`
+     - `a_malformed_response_does_not_release_a_deferred_wake`
+     - `an_answer_before_a_later_m2_does_not_release_the_wake`
+     - `a_later_decision_restarts_the_deferral` (also clears a recorded answer while an older episode runs)
+     - `a_stateless_tear_down_clears_the_answer`
+     - `a_retry_due_at_the_deferral_limit_sends_one_renew`
+   - `a_new_wake_replaces_a_running_one` became `a_decision_during_a_running_wake_waits_for_it`.
+   - Existing admin-wake tests (`s2_tests.rs`, `actor.rs` `revoke_sends_its_renew_in_the_same_pass`, the `admin_tests.rs`
+     radio fixture) now settle the device before the decision, keeping their intent.
+6. **Limits kept, still open (the "confirm" part of E9 item 6):**
+   - Removal is not confirmed by a Topology Response tied to the decision with an explicit zero-BSS entry for each radio.
+     D6 still skips radios that report no BSS and accepts radios the Response omits.
+   - The wake still counts a radio at the M2 hand-off. A lost Tear Down M2 is caught only if a later Response reports the old
+     SSID (N1) or the 40 s cancel fires.
+   - "Settled" is inferred from the controller's own radio states. A renew the agent started on its own is visible only
+     through the M1 it sends.
+   - At the time limit the wake starts even if the agent is still busy, and its Renews can be refused as before.
+   - With no Query in progress (every radio `topo_synchronized` and no `em_config`), nothing checks for a leftover BSS
+     until the next M2 exchange.
+   - A wake, deferred or running, lives only in memory. A controller restart before a durable revoke's Renew goes out
+     (now up to 25 s while deferred) loses it; the rejection is kept and applies at the device's next M1, but an idle agent
+     keeps its BSS until then. This widens the restart gap of E7.
+   - Docker P6 assumes B has settled before the `tc` drop is armed; if B were still settling, its approval wake would be
+     deferred and P6's two-second window could fail. The runs recorded in STATUS passed.
+   - A revoke followed by `forget` makes the device evictable again, and an eviction drops its deferred or running wake,
+     as it already dropped running wakes before E10. The forgotten device's next M1 still gets a Tear Down, but an idle
+     agent keeps its BSS until then.
+   - Moving the device's last radio to another agent leaves the deferred wake with no radio, so it ends without a Renew,
+     as a move already removed a radio from a running episode before E10.
+   - A stateless Tear Down clears the answer but not the Query MIDs (they stay for D6, E4). A delayed Response to a Query
+     sent before that Tear Down can set the answer again and release the wake early. If D6 rejects that Response, the
+     radios stay in `topo_sync_pending` and the next Query or the 40 s cancel triggers a retry, as in the time-limit
+     case. If D6 accepts it (for example zero-BSS or omitted entries), synchronization completes and nothing retries
+     until the next M2 exchange.
+   - No test runs the controller and agent cores together for this race; Docker P9 covers a revoke on a settled device.
 
 ## Revision history
 
+- Erratum E10 (2026-12-06): an admin decision's wake is deferred until the device settles, a current Topology Response
+  arrives or 25 s pass, and the decision forgets the SSIDs each radio's last M2 carried (Stage 3 brief 10; E9 item 6 partly
+  addressed, confirm open).
 - Erratum E9 (2026-12-06): E8 item 11 corrected; a Renew queued behind `onewifi_cb` follows upstream's idle-candidate activation and its answer in
   `onewifi_bssconfig_ind` (Stage 3 brief 9);
   a revoke during a busy renew recorded as open (item 6).
