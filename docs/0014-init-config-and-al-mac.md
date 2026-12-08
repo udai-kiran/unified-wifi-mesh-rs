@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | **Accepted** (2026-11-22, user), rev 8 after two rounds of pre-implementation review. Open choices 3 and 6 wait for the Stage 1 result; the 0012 D9 amendment is conditional on Phase C. Phase A in progress: D2 to D4 implemented in `em-db` (erratum E2, 2026-12-03); D5 in `em-core`; D14 and D15 in `em-ctrl` (erratum E3); D5 selection, D6 and D17's fresh-M1 rule in `em-ctrl` (erratum E4); D17's agent change in `em-agent` (erratum E5); D17's per-device retry and wake in `em-ctrl` (erratum E6) |
+| Status | **Accepted** (2026-11-22, user), rev 8 after two rounds of pre-implementation review. Open choices 3 and 6 wait for the Stage 1 result; the 0012 D9 amendment is conditional on Phase C. Phase A done (closed 2026-12-09, erratum E11): D2 to D4 implemented in `em-db` (erratum E2, 2026-12-03); D5 in `em-core`; D14 and D15 in `em-ctrl` (erratum E3); D5 selection, D6 and D17's fresh-M1 rule in `em-ctrl` (erratum E4); D17's agent change in `em-agent` (erratum E5); D17's per-device retry and wake in `em-ctrl` (erratum E6); D16 (erratum E7); D11 Docker checks (erratum E8); errata E9 and E10 close review items. Phases B and C not started |
 | Date | 2026-11-22 |
 | Upstream | `rdkcentral/unified-wifi-mesh` @ `ba4180ba36748629f10c20babc4320dd69c9db4f` |
 | 1905 layer | `rdkcentral/ieee1905-rs` @ `a6443225db82f7e8aed1c29644d2ed0b947b4d6e` |
@@ -585,6 +585,8 @@ Until slice S7, a wired deployment needs an isolated management VLAN or MACsec (
 - **R6 reference:** upstream describes itself as R5-based and prplMesh's R6 is unfinished, so the specification is the reference for R6 behaviour.
 - **Build:** prplMesh's documented Docker builder is Ubuntu 18.04, so building it is the first task of Stage 4.
 - **Until DPP**, admission is by AL MAC, which can be copied. The gate stops accidents, not attackers.
+- **Revoke is not confirmed** (user, 2026-12-09, erratum E11). After a revoke, no Topology Response has to show that the
+  device removed its BSSs, so a lost Tear Down M2 can leave its credentials on a radio until the next M2 exchange.
 
 ## Alternatives considered
 
@@ -1216,6 +1218,39 @@ decisions and their wakes are port-only (D16, D17), so there is no upstream beha
      case. If D6 accepts it (for example zero-BSS or omitted entries), synchronization completes and nothing retries
      until the next M2 exchange.
    - No test runs the controller and agent cores together for this race; Docker P9 covers a revoke on a settled device.
+
+### E11 (2026-12-09): the removal-confirm gap is an accepted limit, and Phase A is closed (Stage 3 close-out)
+
+User decision (2026-12-09): the "confirm" part of E9 item 6, whose limits E10 item 6 lists, is accepted as a limit. It does not
+get a Stage 3 brief. No code changes.
+
+1. **The limit.** After a revoke, nothing confirms that the device removed its BSSs. No Topology Response tied to the decision
+   has to show every radio with zero BSSs. A lost Tear Down M2, or one of the races in E10 item 6, can leave a revoked device's
+   credentials on a radio. They stay until the radio's next M2 exchange, or until the 40 s `em_config` cancel if a Query is in
+   progress. A controller restart can drop a pending wake (E10 item 6, E7). The rejection itself is durable, so the device's
+   next M1 always gets a Tear Down.
+2. **Why it is accepted.** The accepted risks already say that until DPP the gate stops accidents, not attackers. A device that
+   keeps its credentials on purpose cannot be forced to drop them by any Topology check, because the agent writes its own
+   Response. Confirmation would help only against lost frames and races. In the usual case the next M1 or the 40 s cancel
+   already bounds those.
+3. **Where it comes back.** Stage 5 (protected stores and restart recovery) decides whether a pending wake survives a restart.
+   Stages 7 to 9 (DPP, 1905 keys, protected messaging) make the agent's reports trustworthy, so an explicit confirmation can be
+   reconsidered there. The STATUS follow-up stays open until then.
+4. **Phase A exit (plan Stage 3), with the evidence for each criterion.** The Docker results are those recorded in STATUS
+   for briefs 8 to 10. They were not run again for this erratum.
+
+   | Exit criterion | Evidence |
+   |---|---|
+   | A two-radio AP is discovered, approved and configured through `em-cli` with no restart | Docker P2, P3 |
+   | The same after a lost first Renew | Docker P6 |
+   | Reject, revoke and timeout work | Docker P5, P9, P4 |
+   | Two agents get different SSIDs | Docker P8. The SSIDs are checked as each agent applied them, because M2 settings are encrypted on the wire (E8 item 2) |
+   | A five-BSS radio crosses fragmentation | Docker P7 |
+   | Save failures before and after the rename behave as D16 says | `em-db` `save/tests.rs`: `failures_before_rename_preserve_original_and_clean_up`, `directory_flush_failure_keeps_replacement`; `em-ctrl` `admin_tests.rs`: `approve_waits_for_rename_then_wakes_and_sets_name`, `rename_without_directory_flush_applies_approval` |
+   | A file without the section behaves as today | Docker `run-s0`, `run-s1` and `run-s2` (with `--eviction`) on `docker/Reset.json`, which has no `em-rs:Config` |
+
+   The other open follow-ups in STATUS from Stage 3 do not block the exit. They are recorded limits or later work, for example
+   the unbounded stale-socket probe (E7 16(k)).
 
 ## Revision history
 
