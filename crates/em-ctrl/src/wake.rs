@@ -6,6 +6,7 @@
 use std::time::{Duration, Instant};
 
 use em_cmd::NodeKey;
+use em_core::CtrlState;
 use em_crypto::rand::RandomSource;
 use em_types::MacAddr;
 
@@ -16,6 +17,21 @@ use crate::admission::{AdmissionError, Event, Step};
 pub(crate) const MAX_RENEW_TX: u8 = 5;
 /// The time between two Renews of an episode, and from the fifth to the give-up.
 pub(crate) const RENEW_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The longest an admin decision's wake waits for the device to settle (0014 erratum E10):
+/// the agent's `cfg_renew` and `onewifi_cb` limits (each restarts after more than 10 s) and a margin.
+pub(crate) const WAKE_DEFER_LIMIT: Duration = Duration::from_secs(25);
+
+/// An admin decision's wake waiting for its device to settle (0014 erratum E10).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DeferredWake {
+    /// When the wake starts even if the device has not settled.
+    pub(crate) due: Instant,
+    /// Whether a Topology Response that answers a Query sent since the agent's last M2 and parses
+    /// fully arrived since the deferral (accepted or rejected by D6). A heuristic: the agent
+    /// normally answers only after its WSC exchange. Cleared by each M2 hand-off to the agent.
+    pub(crate) answered: bool,
+}
 
 /// A radio of the episode that has not yet sent a fresh M1.
 #[derive(Debug, Clone, Copy)]
@@ -63,7 +79,8 @@ impl<R: RandomSource> CtrlCore<R> {
     /// radio's band; the port's agent renews every radio on any Renew (0014 D17, E5), so the
     /// controller keeps one episode per device, which stops when every radio of the device has
     /// sent a fresh M1 since the start or after five Renews. A new start replaces a running
-    /// episode. Each Renew carries the band of the first radio still waiting.
+    /// episode; admin decisions wait for it instead (`apply_admission`, erratum E10).
+    /// Each Renew carries the band of the first radio still waiting.
     ///
     /// A radio stops waiting when its M1 is answered through the radio flow, unless it carries
     /// both the CMDU message ID and the enrollee nonce of the last M1 answered before the start
@@ -203,9 +220,89 @@ impl<R: RandomSource> CtrlCore<R> {
         }
     }
 
+    /// Whether any device radio is exchanging WSC messages or synchronizing topology.
+    fn radios_in_flux(&self, agent_al: MacAddr) -> bool {
+        self.nodes.radios_of(agent_al).into_iter().any(|radio| {
+            matches!(
+                self.nodes.state(radio),
+                Some(CtrlState::WscM1Pending | CtrlState::WscM2Sent | CtrlState::TopoSyncPending)
+            )
+        })
+    }
+
+    /// Whether a running wake or a radio's state indicates the device is still settling.
+    fn device_settling(&self, agent_al: MacAddr) -> bool {
+        self.wakes.contains_key(&agent_al) || self.radios_in_flux(agent_al)
+    }
+
+    /// Starts deferred wakes in device order once ready or at their time limit.
+    pub(crate) fn start_settled_wakes(&mut self, now: Instant) {
+        let ready: Vec<_> = self
+            .deferred_wakes
+            .iter()
+            .filter_map(|(agent, entry)| {
+                if entry.due <= now {
+                    Some((*agent, "time limit"))
+                } else if !self.wakes.contains_key(agent)
+                    && (entry.answered || !self.radios_in_flux(*agent))
+                {
+                    Some((*agent, "device settled"))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (agent, reason) in ready {
+            self.deferred_wakes.remove(&agent);
+            tracing::info!(device = %agent, reason, "deferred wake started");
+            self.start_wake(agent, now);
+        }
+    }
+
+    /// Records that a current Topology Query was answered during the deferral.
+    pub(crate) fn deferred_wake_answered(&mut self, agent_al: MacAddr) {
+        if let Some(entry) = self.deferred_wakes.get_mut(&agent_al) {
+            entry.answered = true;
+        }
+    }
+
+    /// Clears the agent's deferred wake answer after every M2 hand-off to the agent, both the
+    /// radio flow's and the stateless Tear Down. An answer describes the configuration before
+    /// that M2 (0014 erratum E10).
+    pub(crate) fn deferred_wake_m2_sent(&mut self, agent_al: MacAddr) {
+        if let Some(entry) = self.deferred_wakes.get_mut(&agent_al) {
+            entry.answered = false;
+        }
+    }
+
+    /// Returns the earliest time limit among deferred wakes.
+    pub(crate) fn deferred_wake_deadline(&self) -> Option<Instant> {
+        self.deferred_wakes.iter().map(|(_, entry)| entry.due).min()
+    }
+
+    /// Marks the SSIDs of each radio's last M2 as no longer expected after an admin decision
+    /// (0014 D6, erratum E10). The M1 message ID and nonce stay: they are the wake's stale-M1
+    /// baseline (`start_wake`). Until a new M2 to the radio records its list, the Topology
+    /// check rejects a Response that still reports one of the old SSIDs.
+    fn forget_expected_ssids(&mut self, al_mac: MacAddr) {
+        for radio in self.nodes.radios_of(al_mac) {
+            if let Some(m2) = self.sent_m2.get_mut(&radio) {
+                m2.ssids = Vec::new();
+            }
+        }
+    }
+
     /// Applies an admin decision and wakes the device when the transition asks for it
     /// (0014 D15, D17). The admin requests call it (Stage 3 brief 7): an approve only
     /// after its save, a revoke or reject at once (D16).
+    /// Before the wake, the SSIDs each radio's last M2 carried stop being expected (erratum E10).
+    /// The wake starts at once when the device is settled: no running episode and no radio in
+    /// `wsc_m1_pending`, `wsc_m2_sent` or `topo_sync_pending`. Otherwise it is deferred until the
+    /// device settles, a Topology Response answering a current Query arrives, or `WAKE_DEFER_LIMIT`
+    /// passes. A later decision while one is deferred restarts the deferral with a new deadline
+    /// and no answer. A running episode is not replaced by an admin decision, except at the
+    /// time limit, when the deferred wake's `start_wake` replaces it (erratum E10).
+    /// Admin wakes have no upstream counterpart (0014 D16, D17).
     pub(crate) fn apply_admission(
         &mut self,
         al_mac: MacAddr,
@@ -214,8 +311,18 @@ impl<R: RandomSource> CtrlCore<R> {
     ) -> Option<Result<Step, AdmissionError>> {
         let result = self.admission.as_mut()?.apply(al_mac, event, now);
         if matches!(result, Ok(Step::Change { wake: true, .. })) {
+            self.forget_expected_ssids(al_mac);
             if self.nodes.radios_of(al_mac).is_empty() {
                 tracing::info!(device = %al_mac, "no radio nodes to wake");
+            } else if self.device_settling(al_mac) {
+                let _ = self.deferred_wakes.insert(
+                    al_mac,
+                    DeferredWake {
+                        due: now + WAKE_DEFER_LIMIT,
+                        answered: false,
+                    },
+                );
+                tracing::info!(device = %al_mac, "wake deferred: the device is still settling");
             } else {
                 self.start_wake(al_mac, now);
             }
